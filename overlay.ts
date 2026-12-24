@@ -20,7 +20,6 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   cleanTerminalText,
-  extractNumberedOptions,
   type RefineThread,
 } from "./thread.ts";
 
@@ -81,7 +80,6 @@ export function getRefineOverlayOptions(widthMode: RefineLayoutMode): OverlayOpt
 type OverlaySubMode =
   | { kind: "chat" }
   | { kind: "edit"; title: string }
-  | { kind: "pick"; options: string[]; selectedIndex: number }
   | { kind: "versions"; selectedIndex: number }
   | { kind: "confirmNew"; selectedIndex: number }
   | {
@@ -362,10 +360,6 @@ export class RefineOverlayComponent extends Container implements Focusable {
       this.handleEditModeInput(data);
       return;
     }
-    if (this.mode.kind === "pick") {
-      this.handlePickModeInput(data);
-      return;
-    }
     if (this.mode.kind === "versions") {
       this.handleVersionsModeInput(data);
       return;
@@ -449,18 +443,6 @@ export class RefineOverlayComponent extends Container implements Focusable {
         this.openDraftEditor("采用最近回复为草稿", this.thread.lastAssistantChat);
         return;
       }
-      if (matchesKey(data, Key.alt("p"))) {
-        const options = extractNumberedOptions(this.thread.lastAssistantChat);
-        if (!options.length) {
-          this.thread.notice = "当前没有编号选项，直接输入即可";
-          this.tui.requestRender();
-          return;
-        }
-        this.mode = { kind: "pick", options, selectedIndex: 0 };
-        this.syncEditorFocus();
-        this.tui.requestRender();
-        return;
-      }
       if (matchesKey(data, Key.alt("v"))) {
         if (!this.thread.versions.length) {
           this.thread.notice = "暂无历史草稿版本";
@@ -516,47 +498,6 @@ export class RefineOverlayComponent extends Container implements Focusable {
       return;
     }
     this.draftEditor.handleInput(data);
-  }
-
-  private handlePickModeInput(data: string): void {
-    if (this.mode.kind !== "pick") return;
-    const { options } = this.mode;
-    if (matchesKey(data, Key.escape)) {
-      this.mode = { kind: "chat" };
-      this.syncEditorFocus();
-      this.tui.requestRender();
-      return;
-    }
-    if (matchesKey(data, Key.up) || data === "k") {
-      this.mode.selectedIndex = (this.mode.selectedIndex - 1 + options.length) % options.length;
-      this.tui.requestRender();
-      return;
-    }
-    if (matchesKey(data, Key.down) || data === "j") {
-      this.mode.selectedIndex = (this.mode.selectedIndex + 1) % options.length;
-      this.tui.requestRender();
-      return;
-    }
-    if (/^[1-8]$/.test(data)) {
-      const idx = Number(data) - 1;
-      if (idx < options.length) {
-        this.applyPickedOption(options[idx]);
-      }
-      return;
-    }
-    if (matchesKey(data, Key.enter)) {
-      this.applyPickedOption(options[this.mode.selectedIndex]);
-    }
-  }
-
-  private applyPickedOption(choice: string): void {
-    const merged = [this.chatEditor.getExpandedText().trim(), choice].filter(Boolean).join("\n");
-    this.chatEditor.setText(merged);
-    this.thread.pendingInput = merged;
-    this.thread.notice = "已填入输入框，可继续补充后按 Enter 发送";
-    this.mode = { kind: "chat" };
-    this.syncEditorFocus();
-    this.tui.requestRender();
   }
 
   private handleVersionsModeInput(data: string): void {
@@ -991,34 +932,6 @@ export class RefineOverlayComponent extends Container implements Focusable {
     return { subHeader, rows };
   }
 
-  private renderPickBody(
-    innerWidth: number,
-    bodyHeight: number,
-    options: string[],
-    selectedIndex: number,
-  ): { subHeader: string; rows: string[] } {
-    this.lastDualPane = false;
-    const subHeader = alignPair(
-      " " + this.theme.fg("accent", this.theme.bold("选择编号选项")),
-      this.theme.fg("dim", "↑↓ 选择 · Enter 填入输入框 · Esc 返回 "),
-      innerWidth,
-    );
-    const listLines: string[] = [];
-    options.forEach((option, idx) => {
-      const selected = idx === selectedIndex;
-      const prefix = selected ? this.theme.fg("accent", "▸ ") : "  ";
-      const wrapped = wrapTextWithAnsi(cleanTerminalText(option), Math.max(1, innerWidth - 6));
-      wrapped.forEach((line, lineIdx) => {
-        const text = selected ? this.theme.fg("accent", this.theme.bold(line)) : line;
-        listLines.push((lineIdx === 0 ? prefix : "  ") + text);
-      });
-    });
-    const rows = Array.from({ length: bodyHeight }, (_, idx) =>
-      " " + fitWidth(listLines[idx] ?? "", Math.max(1, innerWidth - 2)) + " ",
-    );
-    return { subHeader, rows };
-  }
-
   private renderVersionsBody(
     innerWidth: number,
     bodyHeight: number,
@@ -1180,9 +1093,6 @@ export class RefineOverlayComponent extends Container implements Focusable {
     if (this.mode.kind === "edit") {
       return "正在编辑草稿 · 保存后会生成新版本，仍需按 Alt+a 回填主输入框";
     }
-    if (this.mode.kind === "pick") {
-      return "选中后将填入讨论输入框，可继续补充后再发送";
-    }
     if (this.mode.kind === "versions") {
       return "选择任意历史版本可实时预览全文，Enter 恢复为最新版";
     }
@@ -1209,7 +1119,6 @@ export class RefineOverlayComponent extends Container implements Focusable {
     if (this.mode.kind === "edit") {
       items = ["Ctrl+s / Alt+s 保存", "Enter 换行", "Esc 取消"];
     } else if (
-      this.mode.kind === "pick" ||
       this.mode.kind === "versions" ||
       this.mode.kind === "confirmNew" ||
       this.mode.kind === "applyConfirm"
@@ -1225,7 +1134,6 @@ export class RefineOverlayComponent extends Container implements Focusable {
         "Esc 收起",
         "Alt+e 编辑",
         "Alt+v 历史",
-        "Alt+p 选选项",
         "Alt+c 采用",
         "Alt+w/h 尺寸",
       ];
@@ -1263,13 +1171,6 @@ export class RefineOverlayComponent extends Container implements Focusable {
     let bodyResult: { subHeader: string; rows: string[] };
     if (this.mode.kind === "edit") {
       bodyResult = this.renderEditBody(innerWidth, bodyHeight, this.mode.title);
-    } else if (this.mode.kind === "pick") {
-      bodyResult = this.renderPickBody(
-        innerWidth,
-        bodyHeight,
-        this.mode.options,
-        this.mode.selectedIndex,
-      );
     } else if (this.mode.kind === "versions") {
       bodyResult = this.renderVersionsBody(innerWidth, bodyHeight, this.mode.selectedIndex);
     } else if (this.mode.kind === "confirmNew") {

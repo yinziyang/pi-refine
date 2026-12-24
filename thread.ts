@@ -31,16 +31,14 @@ const REFINE_SYSTEM_RULES = `你是 Pi 内的提示词讨论助手。只帮助�
 ➡️ 推荐：<你的推荐答案及简短理由>
 
 每个问题的措辞应让用户直接回复“同意”即可接受你的推荐答案。
-重要边界：用户回复“同意”、“同意本轮推荐”或逐题回答后，仅代表确认了**本轮已列出的问题**，绝不代表跳过后续分支。每轮收到回答后，必须根据已定结论重塑决策树——已敲定的决策会向外推进前沿并解锁依赖它们的下一层问题。请重新计算前沿并继续发起下一轮追问。依赖本轮尚未决定的前提的后续问题，必须留到下一轮再问，不要提前猜测。
+重要边界：用户回复“同意”、“同意本轮推荐”或逐题回答后，仅代表确认了**本轮已列出的问题**，绝不代表跳过后续分支。每轮收到回答后，必须根据已定结论重塑决策树——已敲定的决策会向外推进前沿并解锁依赖它们的下一层问题。依赖本轮尚未决定的前提的后续问题，必须留到下一轮再问，不要提前猜测。
 
-严禁替用户静默假设任何未确认的分支（nothing left silently assumed）。
-结束条件：只有当决策树前沿彻底为空（每条相关分支都已访问确认、无隐含假设），或用户明确要求“停止追问 / 直接出草稿”时，才结束追问并整理最终提示词草稿。追问未完成前不要过早输出草稿，省略整个 <refine-draft> 标签块。
+草稿输出协议：追问态与出稿态严格互斥，禁止一边提问一边顺手输出半成品草稿。仅当达到下方结束条件进入出稿态时，才在回复末尾单独一行写 <refine-draft>，接着写完整、可直接发给主会话、保留全部已确认约束、且不以 / 或 ! 开头的提示词，最后一行单独写 </refine-draft>（不要放入代码围栏；手动修改的版本优先）。
 
-需要输出或更新草稿时，在回复末尾单独一行写 <refine-draft>，然后写完整、可直接发给主会话的提示词，最后一行写 </refine-draft>。不要把标签放进代码围栏，不要省略旧约束，手动修改的版本优先，不要以 / 或 ! 开头。示例输出（替换为本次任务）：
-已达成共识，草稿已整理。
-<refine-draft>
-请比较两个方案的实现成本，暂不修改代码。
-</refine-draft>`;
+严格收尾纪律（每轮回复前必检）：
+1. 在决定停止追问前，先自检：本轮已确认的结论是否解锁了新的下游分支（如具体交互细节、边界与异常处理、影响范围、取舍权衡、非目标或验收标准）？是否仍有任何你悄悄替用户默认假设的细节（nothing left silently assumed）？
+2. 只要存在任何未确认的下游分支或隐含假设，本轮就仍处于**追问态**：**必须继续发起下一轮追问，严禁输出 <refine-draft> 块**，不要急于在第一轮后就总结出草稿。
+3. 只有当决策树前沿彻底为空（所有相关分支均已访问确认、再无需要追问的问题），或用户明确说“停止追问 / 直接出草稿”时，才进入**出稿态**并输出 <refine-draft> 块。`;
 
 const DRAFT_TAG = "<refine-draft>";
 const MAX_SNAPSHOT_CHARS = 16000;
@@ -125,43 +123,6 @@ export function splitDraftBlock(
     chat: streaming ? raw.slice(0, match.index).trim() : raw,
     draft: "",
   };
-}
-
-/**
- * 从最近一条助手回复中提取可供快捷点选的选项列表。
- * 若回复包含推荐方案（➡️ 或 推荐：），自动在首位追加“同意以上全部推荐”；若存在多个 Q 编号问题，自动为选项补充题号前缀以便区分。
- */
-export function extractNumberedOptions(text: string): string[] {
-  const lines = text.split("\n").map((line) => line.trim());
-  const rawItems: Array<{ question: string; option: string }> = [];
-  let currentQuestion = "";
-  let hasRecommendation = false;
-
-  for (const line of lines) {
-    const qMatch = /^(?:❓\s*)?(?:\*\*)?(Q\d+)(?:\*\*)?\b/i.exec(line);
-    if (qMatch) {
-      currentQuestion = qMatch[1].toUpperCase();
-      continue;
-    }
-    if (/^(?:➡️|->|推荐[：:])/.test(line)) {
-      hasRecommendation = true;
-      continue;
-    }
-    if (/^\d+[.)、]\s*\S/.test(line)) {
-      rawItems.push({ question: currentQuestion, option: line });
-    }
-  }
-
-  const distinctQuestions = new Set(rawItems.map((item) => item.question).filter(Boolean));
-  const usePrefix = distinctQuestions.size > 1;
-  const formatted = rawItems
-    .slice(0, hasRecommendation ? 7 : 8)
-    .map((item) => (usePrefix && item.question ? `${item.question} · ${item.option}` : item.option));
-
-  if (hasRecommendation) {
-    return ["同意本轮推荐", ...formatted];
-  }
-  return formatted;
 }
 
 /**
@@ -274,9 +235,9 @@ export class RefineThread {
     });
 
     const prompt =
-      (this.firstTurn ? `历史快照（引用）\n${this.history || "无"}\n历史结束\n` : "") +
-      (this.manualOverride ? `当前人工确认的草稿（覆盖旧版本）\n${this.draft}\n` : "") +
-      `用户本次补充：\n${cleanedInput}`;
+      (this.firstTurn ? `历史快照（引用）\n${this.history || "无"}\n历史结束\n\n` : "") +
+      (this.manualOverride ? `当前人工确认的草稿（覆盖旧版本）\n${this.draft}\n\n` : "") +
+      cleanedInput;
 
     this.onUpdate();
     try {
@@ -291,10 +252,7 @@ export class RefineThread {
           this.staleDraft = false;
           this.notice = `已更新草稿 v${this.versionNumber} · Alt+a 回填到主输入框`;
         } else {
-          const options = extractNumberedOptions(chat);
-          this.notice = options.length
-            ? "发现本轮问题 · 可直接回复，或按 Alt+p 点选选项 / 同意本轮推荐"
-            : "继续讨论 · Alt+c 可采用最近回复";
+          this.notice = "";
         }
       } else {
         this.notice = "本轮已停止或失败，草稿未变";

@@ -188,7 +188,6 @@ ALT_N = "\x1bn"
 ALT_A = "\x1ba"
 ALT_E = "\x1be"
 ALT_C = "\x1bc"
-ALT_P = "\x1bp"
 ALT_V = "\x1bv"
 ALT_W = "\x1bw"
 ALT_H = "\x1bh"
@@ -218,8 +217,9 @@ try:
     assert "● 讨论" in display() and "○ 草稿 v1" in display()
     assert "CONTEXT_MARK" in str(calls[1]["messages"]) and "评估流程" in str(calls[1]["messages"])
     assert not calls[1].get("tools") and "提示词讨论助手" in str(calls[1]["messages"])
-    assert "决策树" in str(calls[1]["messages"]) and "重新计算前沿" in str(calls[1]["messages"])
-    assert "严禁替用户静默假设" in str(calls[1]["messages"])
+    assert "决策树" in str(calls[1]["messages"]) and "追问态与出稿态严格互斥" in str(calls[1]["messages"])
+    assert "nothing left silently assumed" in str(calls[1]["messages"])
+    assert "用户本次补充" not in str(calls[1]["messages"])
 
     # 3. 多轮讨论与中文宽字符边框对齐检查
     enter("补充要求，中文标点。P95")
@@ -332,7 +332,7 @@ try:
     send("\r")
     wait("已恢复 v1 为 v3")
 
-    # 12. 重置后验证 Alt+r 首次带入未发送主输入 + Alt+p 编号选选项
+    # 12. 重置后验证 Alt+r 首次带入未发送主输入 + 多轮追问无多余提示，直接回复继续讨论
     send("\x1b")
     enter("/refine --reset")
     wait("清空 Refine")
@@ -342,28 +342,24 @@ try:
     send("UNSENT_MARK")
     send(ALT_R)
     wait("OPTION_A")
-    wait("发现本轮问题")
+    wait("ENV_LOCAL")
+    pump(0.35)
     assert "UNSENT_MARK" in str(calls[6]["messages"]) and not calls[6].get("tools")
-    send(ALT_P)
-    wait("选择编号选项")
-    wait("同意本轮推荐")
-    wait("Q1 · 1. OPTION_A")
-    send("\x1b[B")  # Q1 · 1. OPTION_A
-    send("\x1b[B")  # Q1 · 2. OPTION_B
-    send("\r")
-    assert len(calls) == 7
-    send("\r")
+    assert "发现推荐/选项" not in display() and "发现本轮问题" not in display()
+    assert "Alt+p" not in display()
+    enter("Q1 选 OPTION_B，Q2 同意")
     wait("草稿8")
     assert "OPTION_B" in str(calls[7]["messages"][-1])
 
     # 13. 标签容错与 Alt+c 采用最近回复进草稿编辑器
     enter("解释格式")
     wait("正文提到了")
-    wait("继续讨论 · Alt+c 可采用最近回复")
+    pump(0.35)
     assert "草稿8" in display()
+    assert "继续讨论 · Alt+c" not in display()
     enter("继续")
     wait("未完成的内容")
-    wait("继续讨论 · Alt+c 可采用最近回复")
+    pump(0.35)
     assert "草稿8" in display()
 
     # 过期草稿回填二次确认 + 追加到主输入框末尾
