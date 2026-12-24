@@ -17,6 +17,48 @@ pi list
 pi -e git:github.com/yinziyang/pi-refine
 ```
 
+## 实际运行截图
+
+以下截图来自 [0.1.1 的代码提交](https://github.com/yinziyang/pi-refine/commit/8c3a7df1fd29a3264c2c48a0b14039c9eb662470)。测试在 Linux 空白用户目录执行上面的 Git 安装命令，直接启动 Pi 1.11.0，未指定本地扩展入口。截图用 xterm.js 回放 Pi 的终端输出后截取，字体和配色随终端而异。
+
+### 用本地模型讨论，再回填
+
+本次使用 Qwen2.5-1.5B-Instruct（Q4_K_M）。第二轮补充压测条件后，模型能关联上轮提到的订单接口，也提到了 P95，但漏掉了“沿用现有压测环境”和“不修改代码”，也没有生成约定的草稿标签。右侧仍显示 v0，此时可以按 **F3** 采用最近回复。
+
+![本地 Qwen 两轮对话，右侧草稿仍为空](q-chat.png)
+
+在编辑器里补回「仅分析，不修改代码」，按 **Enter** 保存为 v1。按 **F6** 回填后，主输入框仍可修改。截图中的草稿还缺少“沿用现有压测环境”，发送前应一并补上。
+
+![补回约束后查看草稿 v1](q-review.png)
+
+![F6 回填后的主输入框及未发送状态](q-apply.png)
+
+### 更多交互
+
+以下截图使用固定的本地流式测试回复，方便重复触发指定状态。窗口、键盘操作和草稿状态均来自实际运行的 Pi。
+
+<details>
+<summary>自动生成草稿和切换悬浮窗口</summary>
+
+模型按格式返回草稿时，左侧显示讨论，右侧更新版本。按 **F2** 切换到右侧悬浮模式，按 **Tab** 查看草稿。
+
+![两轮讨论后的双栏草稿 v2](discussion.png)
+
+![右侧悬浮窗口保留正在输入的文字](side.png)
+
+</details>
+
+<details>
+<summary>恢复历史版本和保护主输入框</summary>
+
+按 **F7** 选择旧版本。若回填会覆盖现有输入，默认选中取消，也可以替换或追加。
+
+![F7 历史版本选择器](versions.png)
+
+![主输入框非空时的回填选项](protect.png)
+
+</details>
+
 ## 使用示例
 
 ```text
@@ -85,6 +127,25 @@ python3 -m venv .venv
 .venv/bin/python -m pip install pexpect==4.9.0 pyte==0.8.2
 .venv/bin/python smoke.py
 ```
+
+要复现从公开 GitHub 仓库安装的过程，可在已安装 Pi 的机器上运行以下命令。测试在临时目录中调用 `pi install`，不使用 `-e`，也不会改写用户的 Git 配置。
+
+```sh
+REFINE_TEST_SOURCE=git:github.com/yinziyang/pi-refine .venv/bin/python smoke.py
+```
+
+| 0.1.1 测试范围 | 结果 |
+| --- | --- |
+| 无 GitHub 凭据的 Git 安装、列出、更新检查、卸载 | 通过，Git 源为公开 HTTPS 地址 |
+| 手动命令、F8 带入未发送文字、上下文继承、工具隔离、多轮聊天 | 通过 |
+| 切换布局、80 列单栏、翻页、收起恢复、生成中断 | 通过 |
+| F3 采用回复、F4 编辑、F5 选择、F6 回填、F7 恢复 | 通过 |
+| 原文保护、追加与替换、命令前缀拦截、取消重置 | 通过 |
+| 正文中提及标签或缺少结束标签 | 保留上一版草稿，允许 F3 手动采用 |
+| Qwen2.5-1.5B 两轮实测 | 能继续讨论，未稳定遵循标签和全部约束 |
+| macOS、Ghostty、ChatGPT 订阅认证 | 本轮未验证 |
+
+上述结果包括补充交互测试和本地模型试验。仓库中的 smoke.py 使用固定回复，覆盖主要回归路径。
 
 类型检查使用 TypeScript 7.1.2（开发机已安装匹配的 Pi 模块），参数为 `tsc --strict --target es2022 --module nodenext --noEmit --skipLibCheck index.ts`。
 
