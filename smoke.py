@@ -218,6 +218,7 @@ try:
     assert "CONTEXT_MARK" in str(calls[1]["messages"]) and "评估流程" in str(calls[1]["messages"])
     assert not calls[1].get("tools") and "提示词讨论助手" in str(calls[1]["messages"])
     assert "决策树" in str(calls[1]["messages"]) and "追问态与出稿态严格互斥" in str(calls[1]["messages"])
+    assert "开头小结" in str(calls[1]["messages"]) and "结尾收尾提示" in str(calls[1]["messages"])
     assert "nothing left silently assumed" in str(calls[1]["messages"])
     assert "用户本次补充" not in str(calls[1]["messages"])
 
