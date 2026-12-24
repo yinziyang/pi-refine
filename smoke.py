@@ -9,7 +9,7 @@ class Model(http.server.BaseHTTPRequestHandler):
   self.send_response(200);self.send_header("Content-Type","text/event-stream");self.end_headers()
   n=len(calls)
   try:
-   for part in (["MAIN_OK"] if n==1 else ["选择方向\n1. OPTION_A\n2. OPTION_B"] if n==7 else ["讨论中 **Pi**", "\n<refine-draft>\n",f"草稿{n} 保留 Merge Train","\n</refine-draft>"])+[None]:
+   for part in (["MAIN_OK"] if n==1 else ["正文提到了 <refine-draft> 和 </refine-draft>，请继续说明。"] if n==9 else ["没有闭合\n<refine-draft>\n未完成的内容"] if n==10 else ["选择方向\n1. OPTION_A\n2. OPTION_B"] if n==7 else ["讨论中 **Pi**", "\n<refine-draft>\n",f"草稿{n} 保留 Merge Train","\n</refine-draft>"])+[None]:
     if n==5: time.sleep(.7)
     chunk={"id":"chatcmpl-test","model":"mock","object":"chat.completion.chunk","created":int(time.time()),"choices":[{"index":0,"delta":{"role":"assistant","content":part} if part else {},"finish_reason":None if part else "stop"}]}
     self.wfile.write(("data: "+json.dumps(chunk)+"\n\n").encode());self.wfile.flush();time.sleep(.05)
@@ -24,7 +24,20 @@ root=pathlib.Path(tmp.name)
 env=dict(HOME=str(root),PI_CODING_AGENT_DIR=str(root),PATH=os.environ["PATH"],TERM="xterm-256color",LANG="en_US.UTF-8",PI_OFFLINE="1",PI_SKIP_VERSION_CHECK="1")
 cli=shutil.which("pi")
 assert cli,"pi must be on PATH"
-p=pexpect.spawn(cli,["--no-session","--model","localtest/mock","-e",str(pathlib.Path(__file__).resolve().with_name("index.ts"))],cwd=str(root),env=env,dimensions=(38,140),encoding="utf8",timeout=1)
+source=os.environ.get("REFINE_TEST_SOURCE")
+args=["--no-session","--model","localtest/mock"]
+if source:
+ import subprocess
+ env["GIT_TERMINAL_PROMPT"]="0"
+ env["GIT_CONFIG_GLOBAL"]="/dev/null"
+ env["GIT_CONFIG_NOSYSTEM"]="1"
+ for k in ("HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy","GIT_SSL_CAINFO","SSL_CERT_FILE","NODE_EXTRA_CA_CERTS"):
+  if k in os.environ:env[k]=os.environ[k]
+ subprocess.run([cli,"install",source],env=env,cwd=root,check=True,timeout=90)
+ subprocess.run([cli,"list"],env=env,cwd=root,check=True)
+else:
+ args+=["-e",str(pathlib.Path(__file__).resolve().with_name("index.ts"))]
+p=pexpect.spawn(cli,args,cwd=str(root),env=env,dimensions=(38,140),encoding="utf8",timeout=1)
 screen=pyte.Screen(140,38);stream=pyte.Stream(screen)
 def display():return "\n".join(l.rstrip() for l in screen.display)
 def pump(d=.35):
@@ -77,6 +90,10 @@ try:
  send("\r");pump(.7);assert "OPTION_B" in str(calls[7]["messages"][-1])
  send("\t");wait("草稿8")
  send("\x1b");wait("UNSENT_MARK")
+ send(F8);send("\t");enter("解释格式");wait("请继续说明");wait("F3 可采用最近回复")
+ send("\t");wait("草稿8")
+ send("\t");enter("继续");wait("未完成的内容");wait("F3 可采用最近回复")
+ send("\t");wait("草稿8")
  print("PASS: main session isolation, no auto-send, conflict, abort, resize, reset")
 except Exception:
  print(display(),len(calls));raise
