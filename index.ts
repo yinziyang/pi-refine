@@ -115,7 +115,7 @@ export default function refine(pi: ExtensionAPI) {
 
     void ctx.ui
       .custom<void>(
-        (tui, theme, _keys, done) => {
+        (tui, theme, keys, done) => {
           const finish = () => {
             if (runtime.closed) return;
             runtime.closed = true;
@@ -126,13 +126,20 @@ export default function refine(pi: ExtensionAPI) {
           };
           runtime.close = finish;
 
-          const component = new RefineOverlayComponent(tui, theme, activeThread, {
+          const component = new RefineOverlayComponent(tui, theme, keys, activeThread, {
             getWidthMode: () => widthMode,
             getHeightMode: () => heightMode,
+            getOverlayBounds: () => runtime.handle?.getBounds(),
             isMainStale: () => {
               const current = thread;
               return Boolean(current && ctx.sessionManager.getLeafId() !== current.leafId);
             },
+            isImagesBlocked: () => {
+              const getter = (pi as { getSettings?: () => { images?: { blockImages?: boolean } } })
+                .getSettings;
+              return typeof getter === "function" && getter().images?.blockImages === true;
+            },
+            onTerminalInput: (listener) => ctx.ui.onTerminalInput(listener),
             getMainEditorText: () => ctx.ui.getEditorText(),
             applyToMainEditor: (text, versionNumber) => {
               ctx.ui.setEditorText(text);
@@ -143,6 +150,12 @@ export default function refine(pi: ExtensionAPI) {
             },
             onDismiss: () => {
               closeOverlay(ctx);
+            },
+            onFocus: () => {
+              runtime.handle?.focus();
+              component.focused = true;
+              component.refresh();
+              syncBackgroundStatus(ctx);
             },
             onUnfocus: () => {
               runtime.handle?.unfocus();

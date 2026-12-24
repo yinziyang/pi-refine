@@ -1,13 +1,16 @@
 """在隔离的真实 Pi 终端中运行 Refine 端到端测试，需安装 pexpect 与 pyte。"""
+import base64
 import http.server
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
+import zlib
 
 import pexpect
 import pyte
@@ -90,14 +93,14 @@ root = pathlib.Path(tmp.name)
 (root / "models.json").write_text(
     json.dumps(
         {
-            "providers": {
-                "localtest": {
-                    "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
-                    "api": "openai-completions",
-                    "apiKey": "mock",
-                    "models": [{"id": "mock"}],
-                }
-            }
+    "providers": {
+        "localtest": {
+            "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+            "api": "openai-completions",
+            "apiKey": "mock",
+            "models": [{"id": "mock", "input": ["text", "image"]}],
+        }
+    }
         }
     )
 )
@@ -181,6 +184,32 @@ def send(data, delay=0.28):
 def enter(text):
     send(text)
     send("\r")
+
+
+def click_text(target, offset=1, from_bottom=False):
+    col, row = find_cell_pos(target, from_bottom=from_bottom)
+    col += offset
+    send(f"\x1b[<0;{col};{row}M", delay=0.1)
+    send(f"\x1b[<0;{col};{row}m", delay=0.35)
+
+
+def find_cell_pos(target, from_bottom=False):
+    """在 pyte 屏幕缓冲中精确定位目标文本首字符的 1-based (col, row) 终端坐标。"""
+    row_indices = range(screen.lines - 1, -1, -1) if from_bottom else range(screen.lines)
+    for y in row_indices:
+        row = screen.buffer[y]
+        chars = []
+        cols = []
+        for x in range(screen.columns):
+            ch = row[x].data
+            if ch != "":
+                chars.append(ch)
+                cols.append(x)
+        joined = "".join(chars)
+        idx = joined.find(target)
+        if idx != -1:
+            return cols[idx] + 1, y + 1
+    raise AssertionError(f"Text not found on screen for click: {target!r}\n{display()}")
 
 
 ALT_R = "\x1br"
@@ -402,18 +431,37 @@ try:
     wait("已新建讨论")
     enter("全新话题")
     wait("草稿11")
+    wait("已更新草稿 v1")
     assert "MAIN_AFTER_APPLY" in str(calls[10]["messages"])
     assert "UNSENT_MARK" not in str(calls[10]["messages"])
 
-    # 15. /refine --new 直接从主会话新建讨论
-    send("\x1b")
+    # 15. 鼠标点击端到端验证（按钮、列表、顶部控制、拖动不误触）
+    # 拖动释放（col 不同）不应触发点击
+    c_edit, r_edit = find_cell_pos("[编辑]", from_bottom=True)
+    send(f"\x1b[<0;{c_edit + 1};{r_edit}M", delay=0.1)
+    send(f"\x1b[<0;{c_edit + 4};{r_edit}m", delay=0.3)
+    assert "编辑草稿" not in display(), "拖动释放不应触发点击按钮"
+
+    click_text("[编辑]", from_bottom=True)
+    wait("编辑草稿")
+    click_text("[取消]", from_bottom=True)
+    wait("草稿11")
+
+    click_text("[新建]", from_bottom=True)
+    wait("新建讨论")
+    click_text("2. 取消")
+    wait("草稿11")
+
+    click_text("[×]")
     wait("Alt+r 恢复")
+
+    # 16. /refine --new 直接从主会话新建讨论
     send("\x15")
     enter("/refine --new 直接开启新话题")
     wait("草稿12")
     assert "全新话题" not in str(calls[11]["messages"])
 
-    print("PASS: floating overlay, non-blocking focus, Alt+n new thread, grilling recommendations, inline panels, safety guards")
+    print("PASS: floating overlay, mouse clicks, non-blocking focus, Alt+n new thread, grilling recommendations, inline panels, safety guards")
 except Exception:
     print("=== SCREEN DUMP ===")
     print(display())
@@ -423,3 +471,165 @@ finally:
     p.close(force=True)
     server.shutdown()
     tmp.cleanup()
+
+
+def make_valid_1x1_png():
+    """构造一个合法的 1x1 RGB PNG 二进制，供 SSH OSC 5522 图片粘贴端到端测试使用。"""
+    def chunk(kind, data):
+        body = kind + data
+        return len(data).to_bytes(4, "big") + body + (zlib.crc32(body) & 0xFFFFFFFF).to_bytes(4, "big")
+    sig = b"\x89PNG\r\n\x1a\n"
+    ihdr = chunk(b"IHDR", (1).to_bytes(4, "big") + (1).to_bytes(4, "big") + bytes([8, 2, 0, 0, 0]))
+    idat = chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00"))
+    iend = chunk(b"IEND", b"")
+    return sig + ihdr + idat + iend
+
+
+def test_ssh_osc_image_paste():
+    """在模拟 SSH 终端环境中验证 Ctrl+v / [贴图] 通过 OSC 5522 接收图片、展示附件并随消息发给模型。"""
+    ssh_calls = []
+
+    class SshMockHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            ssh_calls.append(json.loads(self.rfile.read(length)))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for part in ["已看到附带图片。", None]:
+                chunk = {
+                    "id": "chatcmpl-ssh-img",
+                    "model": "mock-vision",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": part} if part else {},
+                            "finish_reason": None if part else "stop",
+                        }
+                    ],
+                }
+                self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SshMockHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tmp_dir = tempfile.TemporaryDirectory()
+    r = pathlib.Path(tmp_dir.name)
+    (r / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "localtest": {
+                        "baseUrl": f"http://127.0.0.1:{srv.server_port}/v1",
+                        "api": "openai-completions",
+                        "apiKey": "mock",
+                        "models": [{"id": "mock-vision", "input": ["text", "image"]}],
+                    }
+                }
+            }
+        )
+    )
+    (r / "settings.json").write_text('{"quietStartup":true,"lastChangelogVersion":"1.11.0"}')
+    ssh_env = dict(
+        HOME=str(r),
+        PI_CODING_AGENT_DIR=str(r),
+        PATH=os.environ["PATH"],
+        TERM="xterm-256color",
+        LANG="en_US.UTF-8",
+        PI_OFFLINE="1",
+        PI_SKIP_VERSION_CHECK="1",
+        SSH_TTY="/dev/pts/0",
+    )
+    proc = pexpect.spawn(
+        cli,
+        ["--no-session", "--model", "localtest/mock-vision", "-e", str(pathlib.Path(__file__).resolve().with_name("index.ts"))],
+        cwd=str(r),
+        env=ssh_env,
+        dimensions=(32, 128),
+        encoding="utf8",
+        timeout=1,
+    )
+    sc = pyte.Screen(128, 32)
+    st = pyte.Stream(sc)
+    raw_log = []
+
+    def pump_raw(dur=0.35):
+        end = time.time() + dur
+        while time.time() < end:
+            try:
+                data = proc.read_nonblocking(60000, 0.05)
+                raw_log.append(data)
+                st.feed(data)
+            except pexpect.TIMEOUT:
+                pass
+            except pexpect.EOF:
+                raise RuntimeError("SSH Pi exited unexpectedly")
+
+    def screen_text():
+        return "\n".join(line.rstrip() for line in sc.display)
+
+    def wait_text(target, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            pump_raw(0.1)
+            if target in screen_text():
+                print("OK SSH", target, flush=True)
+                return
+        raise AssertionError(f"SSH timed out waiting for: {target!r}\n{screen_text()}")
+
+    def wait_osc_id(expected_b64_mime, timeout=6):
+        end = time.time() + timeout
+        pat = re.compile(r"\x1b\]5522;type=read:id=([0-9a-f]+);" + re.escape(expected_b64_mime) + r"\x1b\\")
+        while time.time() < end:
+            pump_raw(0.08)
+            joined = "".join(raw_log)
+            m = pat.search(joined)
+            if m:
+                raw_log.clear()
+                return m.group(1)
+        raise AssertionError(f"Did not observe OSC 5522 read for {expected_b64_mime}")
+
+    try:
+        wait_text("128k", 30)
+        pump_raw(0.4)
+        proc.send("/refine\r")
+        wait_text("不会执行工具")
+        raw_log.clear()
+
+        # 触发 Ctrl+v，走 SSH OSC 5522 协议回传 1x1 PNG
+        proc.send("\x16")
+        list_id = wait_osc_id(base64.b64encode(b".").decode())
+        mime_dot = base64.b64encode(b".").decode()
+        mime_list_payload = base64.b64encode(b"image/png\n").decode()
+        proc.send(f"\x1b]5522;type=read:id={list_id}:status=OK;\x1b\\")
+        proc.send(f"\x1b]5522;type=read:id={list_id}:status=DATA:mime={mime_dot};{mime_list_payload}\x1b\\")
+        proc.send(f"\x1b]5522;type=read:id={list_id}:status=DONE;\x1b\\")
+
+        mime_png_b64 = base64.b64encode(b"image/png").decode()
+        img_id = wait_osc_id(mime_png_b64)
+        png_b64 = base64.b64encode(make_valid_1x1_png()).decode()
+        proc.send(f"\x1b]5522;type=read:id={img_id}:status=OK;\x1b\\")
+        proc.send(f"\x1b]5522;type=read:id={img_id}:status=DATA:mime={mime_png_b64};{png_b64}\x1b\\")
+        proc.send(f"\x1b]5522;type=read:id={img_id}:status=DONE;\x1b\\")
+
+        wait_text("#1 PNG 1×1")
+        wait_text("[Image #1]")
+        proc.send("看下这张截图\r")
+        wait_text("已看到附带图片")
+        assert len(ssh_calls) == 1
+        req_str = json.dumps(ssh_calls[0], ensure_ascii=False)
+        assert f"data:image/png;base64,{png_b64}" in req_str and "看下这张截图" in req_str
+        print("PASS: SSH OSC 5522 image paste & multimodal prompt delivery")
+    finally:
+        proc.close(force=True)
+        srv.shutdown()
+        tmp_dir.cleanup()
+
+
+test_ssh_osc_image_paste()

@@ -14,10 +14,21 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
   type Focusable,
+  type KeybindingsManager,
+  type OverlayBounds,
   type OverlayOptions,
   type TUI,
+  type TuiInputListener,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
+import {
+  createOscClipboard,
+  formatAttachmentLabel,
+  isSshSession,
+  readImagePasteSettings,
+  readLocalClipboardImages,
+  type ImagePasteSettings,
+} from "./image-paste.ts";
 import {
   cleanTerminalText,
   type RefineThread,
@@ -92,14 +103,52 @@ type OverlaySubMode =
 export interface RefineOverlayCallbacks {
   getWidthMode: () => RefineLayoutMode;
   getHeightMode: () => RefineLayoutMode;
+  getOverlayBounds: () => OverlayBounds | undefined;
   isMainStale: () => boolean;
+  isImagesBlocked: () => boolean;
+  onTerminalInput: (listener: TuiInputListener) => () => void;
   getMainEditorText: () => string;
   applyToMainEditor: (text: string, versionNumber: number) => void;
   onNewThread: () => Promise<void>;
   onDismiss: () => void;
+  onFocus: () => void;
   onUnfocus: () => void;
   onToggleWidth: () => void;
   onToggleHeight: () => void;
+}
+
+type HitAction =
+  | { kind: "pane"; pane: 0 | 1 }
+  | { kind: "apply" }
+  | { kind: "newThread" }
+  | { kind: "pasteImage" }
+  | { kind: "removeImage"; marker: string }
+  | { kind: "clearImages" }
+  | { kind: "edit" }
+  | { kind: "capture" }
+  | { kind: "versions" }
+  | { kind: "unfocus" }
+  | { kind: "toggleWidth" }
+  | { kind: "toggleHeight" }
+  | { kind: "dismiss" }
+  | { kind: "saveEdit" }
+  | { kind: "cancelSubMode" }
+  | { kind: "confirmSubMode" }
+  | { kind: "selectVersion"; index: number }
+  | { kind: "confirmNewChoice"; choice: 0 | 1 }
+  | { kind: "applyConfirmChoice"; choice: number };
+
+interface HitTarget {
+  row: number;
+  startX: number;
+  endX: number;
+  action: HitAction;
+}
+
+interface ActionChip {
+  label: string;
+  shortcut?: string;
+  action: HitAction;
 }
 
 /**
@@ -136,20 +185,35 @@ function sliceEditorLines(lines: string[], maxLines: number): string[] {
 }
 
 /**
- * 按可用宽度拼接底部按键提示，从高优先级项开始放入，避免超出宽度时折行或生硬截断。
+ * 按可用宽度拼接底部可点击操作项，同步返回每项相对于起始列的显示范围，避免超出宽度折行。
  */
-function buildResponsiveHints(items: string[], maxWidth: number): string {
-  const sep = " · ";
-  const picked: string[] = [];
+function buildClickableChipBar(
+  chips: ActionChip[],
+  maxWidth: number,
+  formatChip: (chip: ActionChip) => string,
+  separator: string,
+): { text: string; spans: Array<{ startOffset: number; endOffset: number; action: HitAction }> } {
+  const sepWidth = visibleWidth(separator);
+  const parts: string[] = [];
+  const spans: Array<{ startOffset: number; endOffset: number; action: HitAction }> = [];
   let used = 0;
-  for (const item of items) {
-    const itemWidth = visibleWidth(item);
-    const added = picked.length === 0 ? itemWidth : visibleWidth(sep) + itemWidth;
-    if (used + added > maxWidth) break;
-    picked.push(item);
-    used += added;
+
+  for (const chip of chips) {
+    const rendered = formatChip(chip);
+    const chipWidth = visibleWidth(rendered);
+    const prefixWidth = parts.length === 0 ? 0 : sepWidth;
+    if (used + prefixWidth + chipWidth > maxWidth) break;
+    const startOffset = used + prefixWidth;
+    parts.push(rendered);
+    spans.push({
+      startOffset,
+      endOffset: startOffset + chipWidth,
+      action: chip.action,
+    });
+    used = startOffset + chipWidth;
   }
-  return picked.join(sep);
+
+  return { text: parts.join(separator), spans };
 }
 
 /**
@@ -158,19 +222,29 @@ function buildResponsiveHints(items: string[], maxWidth: number): string {
 export class RefineOverlayComponent extends Container implements Focusable {
   private readonly tui: TUI;
   private readonly theme: ExtensionContext["ui"]["theme"];
+  private readonly keybindings: KeybindingsManager;
   private thread: RefineThread;
   private readonly callbacks: RefineOverlayCallbacks;
   private readonly chatEditor: Editor;
   private readonly draftEditor: Editor;
   private readonly managesMouseReporting: boolean;
+  private readonly pasteSettings: ImagePasteSettings;
+  private readonly sshSession: boolean;
+  private readonly oscClipboard: ReturnType<typeof createOscClipboard>;
+  private readonly offTerminalInput: () => void;
 
   private _focused = true;
   private disposed = false;
   private creatingNewThread = false;
+  private pasteStatus = "";
+  private localPasteAbort: AbortController | undefined;
+  private possibleDuplicateMarkers = new Set<string>();
   private activePane: 0 | 1 = 0;
   private scrollOffsets: [number, number] = [0, 0];
   private lastDualPane = false;
   private lastLeftPaneWidth = 0;
+  private hitTargets: HitTarget[] = [];
+  private pendingSgrPress: { col: number; row: number } | null = null;
   private mode: OverlaySubMode = { kind: "chat" };
 
   get focused(): boolean {
@@ -185,15 +259,19 @@ export class RefineOverlayComponent extends Container implements Focusable {
   constructor(
     tui: TUI,
     theme: ExtensionContext["ui"]["theme"],
+    keybindings: KeybindingsManager,
     thread: RefineThread,
     callbacks: RefineOverlayCallbacks,
   ) {
     super();
     this.tui = tui;
     this.theme = theme;
+    this.keybindings = keybindings;
     this.thread = thread;
     this.callbacks = callbacks;
     this.managesMouseReporting = tui.mode !== "fullscreen";
+    this.pasteSettings = readImagePasteSettings();
+    this.sshSession = isSshSession();
 
     const editorTheme = {
       borderColor: (s: string) => theme.fg("borderMuted", s),
@@ -202,23 +280,265 @@ export class RefineOverlayComponent extends Container implements Focusable {
     this.chatEditor = new Editor(tui, editorTheme, { paddingX: 0 });
     this.chatEditor.setText(thread.pendingInput);
     this.chatEditor.onSubmit = (value) => {
-      const trimmed = value.trim();
-      if (!trimmed || this.thread.busy) return;
-      this.chatEditor.addToHistory(trimmed);
-      this.chatEditor.setText("");
-      this.thread.pendingInput = "";
-      this.activePane = 0;
-      this.scrollOffsets[0] = 0;
-      void this.thread.send(trimmed);
+      this.handleChatSubmit(value);
     };
 
     this.draftEditor = new Editor(tui, editorTheme, { paddingX: 0 });
     this.draftEditor.disableSubmit = true;
 
+    this.oscClipboard = createOscClipboard({
+      ...this.pasteSettings,
+      isPaste: (data) => this.matchesPasteImageKey(data),
+      acceptChunk: (prefix, chunk) => {
+        if (!prefix.length) {
+          this.possibleDuplicateMarkers = new Set(this.thread.pendingImages.map((img) => img.marker));
+        }
+        const size = prefix.length + chunk.length;
+        let remaining = this.pasteSettings.maxBytes;
+        for (const item of this.thread.pendingImages) {
+          remaining -= item.bytes.length;
+          if (!item.bytes.subarray(prefix.length, size).equals(chunk)) {
+            this.possibleDuplicateMarkers.delete(item.marker);
+          }
+        }
+        return (
+          size <= remaining ||
+          this.thread.pendingImages.some((item) => this.possibleDuplicateMarkers.has(item.marker))
+        );
+      },
+      write: (data) => this.tui.terminal?.write?.(data),
+      progress: (text) => {
+        this.pasteStatus = text ?? "";
+        this.tui.requestRender();
+      },
+      fail: (message) => {
+        this.pasteStatus = "";
+        this.thread.notice = message;
+        this.tui.requestRender();
+      },
+      receive: (bytes, mimeType) => {
+        this.pasteStatus = "";
+        this.receivePastedImage(bytes, mimeType);
+      },
+    });
+    this.offTerminalInput = this.sshSession
+      ? this.callbacks.onTerminalInput(this.oscClipboard.onTerminalInput)
+      : () => {};
+
     if (this.managesMouseReporting) {
       this.tui.terminal?.write?.("\x1b[?1000h\x1b[?1006h");
     }
     this.syncEditorFocus();
+  }
+
+  private get pasteBusy(): boolean {
+    return Boolean(this.localPasteAbort) || this.oscClipboard.busy;
+  }
+
+  private matchesPasteImageKey(data: string): boolean {
+    if (this.pasteSettings.shortcut) {
+      return matchesKey(data, this.pasteSettings.shortcut);
+    }
+    return this.keybindings.matches(data, "app.clipboard.pasteImage");
+  }
+
+  private cancelImagePaste(): void {
+    this.oscClipboard.cancel();
+    this.localPasteAbort?.abort();
+    this.localPasteAbort = undefined;
+    if (this.pasteStatus) {
+      this.pasteStatus = "";
+      this.tui.requestRender();
+    }
+  }
+
+  private reconcileAttachments(sourceText?: string): void {
+    if (!this.thread.pendingImages.length) return;
+    const text = sourceText ?? this.chatEditor.getExpandedText();
+    this.thread.pendingImages = this.thread.pendingImages.filter((item) => {
+      const first = text.indexOf(item.marker);
+      if (first === -1) return false;
+      if (first !== text.lastIndexOf(item.marker)) {
+        this.thread.notice = "图片占位符重复，已解除绑定，请重新粘贴";
+        return false;
+      }
+      return true;
+    });
+  }
+
+  private receivePastedImage(bytes: Buffer, mimeType: string): void {
+    this.reconcileAttachments();
+    if (this.thread.pendingImages.some((item) => item.bytes.equals(bytes))) {
+      this.thread.notice = "该图片已添加";
+      this.tui.requestRender();
+      return;
+    }
+    const totalBytes = this.thread.pendingImages.reduce((sum, item) => sum + item.bytes.length, bytes.length);
+    if (
+      this.thread.pendingImages.length >= this.pasteSettings.maxImages ||
+      totalBytes > this.pasteSettings.maxBytes
+    ) {
+      this.thread.notice = "已超出单条消息的图片数量或容量上限";
+      this.tui.requestRender();
+      return;
+    }
+    const currentText = this.chatEditor.getExpandedText();
+    let marker: string;
+    do {
+      this.thread.imageSerial += 1;
+      marker = `[Image #${this.thread.imageSerial}]`;
+    } while (currentText.includes(marker));
+
+    const insertAtCursor = (this.chatEditor as { insertTextAtCursor?: (text: string) => void })
+      .insertTextAtCursor;
+    if (typeof insertAtCursor === "function") {
+      insertAtCursor.call(this.chatEditor, marker);
+    } else {
+      this.chatEditor.setText(currentText ? `${currentText} ${marker}` : marker);
+    }
+    if (!this.chatEditor.getExpandedText().includes(marker)) {
+      this.thread.notice = "当前输入框无法插入图片占位符";
+      this.tui.requestRender();
+      return;
+    }
+
+    const label = formatAttachmentLabel(marker, bytes, mimeType);
+    this.thread.pendingImages.push({ marker, bytes, mimeType, label });
+    this.thread.pendingInput = this.chatEditor.getExpandedText();
+    this.thread.notice = `已添加图片 ${label}`;
+    this.tui.requestRender();
+  }
+
+  private removeAttachment(marker: string): void {
+    const before = this.thread.pendingImages.length;
+    this.thread.pendingImages = this.thread.pendingImages.filter((item) => item.marker !== marker);
+    if (this.thread.pendingImages.length === before) return;
+    const text = this.chatEditor.getExpandedText();
+    const cleaned = text.replace(marker, "").replace(/\s{2,}/g, " ");
+    this.chatEditor.setText(cleaned);
+    this.thread.pendingInput = cleaned;
+    this.thread.notice = "";
+    this.tui.requestRender();
+  }
+
+  private clearAllAttachments(): void {
+    if (!this.thread.pendingImages.length) return;
+    let text = this.chatEditor.getExpandedText();
+    for (const item of this.thread.pendingImages) {
+      text = text.replace(item.marker, "");
+    }
+    text = text.replace(/\s{2,}/g, " ").trim();
+    this.thread.pendingImages = [];
+    this.chatEditor.setText(text);
+    this.thread.pendingInput = text;
+    this.thread.notice = "已清空待发送图片";
+    this.tui.requestRender();
+  }
+
+  private async requestPasteImage(): Promise<void> {
+    if (this.mode.kind !== "chat" || this.thread.busy) return;
+    if (this.sshSession) {
+      this.oscClipboard.request();
+      return;
+    }
+    if (this.localPasteAbort) return;
+    const controller = new AbortController();
+    this.localPasteAbort = controller;
+    this.pasteStatus = "读取本机图片 · Esc 取消";
+    this.tui.requestRender();
+    const timer = setTimeout(() => {
+      if (this.localPasteAbort === controller) {
+        this.cancelImagePaste();
+        this.thread.notice = "读取本机图片超时";
+        this.tui.requestRender();
+      }
+    }, this.pasteSettings.totalTimeoutMs);
+
+    try {
+      const pictures = await readLocalClipboardImages(
+        this.pasteSettings.maxBytes,
+        this.pasteSettings.maxImages,
+        controller.signal,
+      );
+      if (controller.signal.aborted || this.disposed) return;
+      this.reconcileAttachments();
+      const unique = this.thread.pendingImages.map((item) => item.bytes);
+      for (const pic of pictures) {
+        if (!unique.some((existing) => existing.equals(pic.bytes))) {
+          unique.push(pic.bytes);
+        }
+      }
+      const total = unique.reduce((sum, buf) => sum + buf.length, 0);
+      if (unique.length > this.pasteSettings.maxImages || total > this.pasteSettings.maxBytes) {
+        this.thread.notice = "已超出单条消息的图片数量或容量上限，本次未添加图片";
+        this.tui.requestRender();
+        return;
+      }
+      for (const pic of pictures) {
+        this.receivePastedImage(pic.bytes, pic.mimeType);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        this.thread.notice =
+          error instanceof Error ? error.message : "读取本机图片失败";
+        this.tui.requestRender();
+      }
+    } finally {
+      clearTimeout(timer);
+      if (this.localPasteAbort === controller) {
+        this.localPasteAbort = undefined;
+        this.pasteStatus = "";
+        this.tui.requestRender();
+      }
+    }
+  }
+
+  private handleChatSubmit(value: string): void {
+    const restoreOnReject = (message: string) => {
+      this.chatEditor.setText(value);
+      this.thread.pendingInput = value;
+      this.thread.notice = message;
+      this.tui.requestRender();
+    };
+    if (this.pasteBusy) {
+      restoreOnReject("图片接收中，请稍候或按 Esc 取消");
+      return;
+    }
+    if (this.thread.busy) {
+      restoreOnReject("上一轮仍在生成，请稍候");
+      return;
+    }
+    // Editor.submitValue 会先清空缓冲区再触发 onSubmit，这里必须基于提交前的 value 核对附件占位符。
+    this.reconcileAttachments(value);
+    const trimmed = value.trim();
+    const attachments = [...this.thread.pendingImages];
+    if (!trimmed && attachments.length === 0) return;
+
+    if (attachments.length > 0) {
+      if (this.callbacks.isImagesBlocked()) {
+        restoreOnReject("Pi 已禁用图片输入，请先移除附件");
+        return;
+      }
+      if (!this.thread.modelSupportsImage()) {
+        restoreOnReject("当前模型不支持图片，请切换视觉模型或移除附件");
+        return;
+      }
+      const maxImages = this.thread.maxModelImages();
+      if (attachments.length > maxImages) {
+        restoreOnReject(`当前模型最多接收 ${maxImages} 张图片，请减少附件`);
+        return;
+      }
+    }
+
+    if (trimmed) {
+      this.chatEditor.addToHistory(trimmed);
+    }
+    this.chatEditor.setText("");
+    this.thread.pendingInput = "";
+    this.thread.pendingImages = [];
+    this.activePane = 0;
+    this.scrollOffsets[0] = 0;
+    void this.thread.send(trimmed, attachments);
   }
 
   private get borderless(): boolean {
@@ -251,6 +571,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
    * 原地切换到新的讨论会话，不关闭浮窗并重置输入框、滚动位置与子视图状态。
    */
   replaceThread(nextThread: RefineThread): void {
+    this.cancelImagePaste();
     this.thread = nextThread;
     this.creatingNewThread = false;
     this.activePane = 0;
@@ -282,6 +603,8 @@ export class RefineOverlayComponent extends Container implements Focusable {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelImagePaste();
+    this.offTerminalInput();
     this.persistPendingInput();
     if (this.managesMouseReporting) {
       this.tui.terminal?.write?.("\x1b[?1000l\x1b[?1006l");
@@ -289,25 +612,63 @@ export class RefineOverlayComponent extends Container implements Focusable {
   }
 
   /**
-   * 处理全屏 Pi 派发的归一化鼠标滚轮事件，消费事件避免滚透底层主会话。
+   * 处理全屏 Pi 派发的归一化鼠标事件，消费滚轮防止滚透主会话，并响应单次左键点击热区。
    */
   override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
-    if (event.type !== "wheel") return undefined;
-    if (this.mode.kind === "chat" && event.wheelDelta) {
-      const targetPane = this.resolveWheelPane(event.x);
-      // wheelDelta < 0 表示向上滚动历史，对应距底部的偏移量增大。
-      this.scrollPane(targetPane, -event.wheelDelta);
+    if (event.type === "wheel") {
+      if (this.mode.kind === "chat" && event.wheelDelta) {
+        const targetPane = this.resolveWheelPane(event.x);
+        // wheelDelta < 0 表示向上滚动历史，对应距底部的偏移量增大。
+        this.scrollPane(targetPane, -event.wheelDelta);
+      }
+      return {
+        handled: true,
+        target: {
+          component: this,
+          originX: event.screenX - event.x,
+          originY: event.screenY - event.y,
+          width: event.width,
+          height: event.height,
+        },
+      };
     }
-    return {
-      handled: true,
-      target: {
-        component: this,
-        originX: event.screenX - event.x,
-        originY: event.screenY - event.y,
-        width: event.width,
-        height: event.height,
-      },
-    };
+
+    if (event.type === "click" && event.button === "left" && (event.clickCount ?? 1) === 1) {
+      const hit = this.handleLocalClick(event.x, event.y);
+      if (hit) {
+        const focusOverlay = hit.kind !== "unfocus" && hit.kind !== "dismiss" && hit.kind !== "apply";
+        if (focusOverlay && !this._focused) {
+          this.callbacks.onFocus();
+        }
+        return {
+          handled: true,
+          focus: focusOverlay,
+          target: {
+            component: this,
+            originX: event.screenX - event.x,
+            originY: event.screenY - event.y,
+            width: event.width,
+            height: event.height,
+          },
+        };
+      }
+      if (!this._focused) {
+        this.callbacks.onFocus();
+        return {
+          handled: true,
+          focus: true,
+          target: {
+            component: this,
+            originX: event.screenX - event.x,
+            originY: event.screenY - event.y,
+            width: event.width,
+            height: event.height,
+          },
+        };
+      }
+    }
+
+    return undefined;
   }
 
   private resolveWheelPane(localX: number): 0 | 1 {
@@ -316,12 +677,195 @@ export class RefineOverlayComponent extends Container implements Focusable {
     return localX > borderOffset + this.lastLeftPaneWidth ? 1 : 0;
   }
 
-  private parseSgrWheelDelta(data: string): number | null {
+  private parseSgrMouse(
+    data: string,
+  ): { button: number; col: number; row: number; pressed: boolean } | null {
     const match = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
     if (!match) return null;
-    const button = Number(match[1]);
-    if ((button & 64) !== 64) return null;
-    return (button & 1) === 0 ? 3 : -3;
+    return {
+      button: Number(match[1]),
+      col: Number(match[2]),
+      row: Number(match[3]),
+      pressed: match[4] === "M",
+    };
+  }
+
+  private handleSgrMouseInput(data: string): boolean {
+    const mouse = this.parseSgrMouse(data);
+    if (!mouse) return false;
+    if ((mouse.button & 64) === 64) {
+      if (this.mode.kind === "chat") {
+        this.scrollPane(this.activePane, (mouse.button & 1) === 0 ? 3 : -3);
+      }
+      return true;
+    }
+    // 仅响应无修饰键的左键单击，拖动释放时忽略以免干扰终端拖选文本。
+    const isPlainLeft = (mouse.button & 3) === 0 && (mouse.button & 28) === 0;
+    if (!isPlainLeft) return true;
+    if (mouse.pressed) {
+      this.pendingSgrPress = { col: mouse.col, row: mouse.row };
+      return true;
+    }
+    const press = this.pendingSgrPress;
+    this.pendingSgrPress = null;
+    if (!press || press.col !== mouse.col || press.row !== mouse.row) {
+      return true;
+    }
+    const bounds = this.callbacks.getOverlayBounds();
+    if (!bounds) return true;
+    const localX = mouse.col - 1 - bounds.col;
+    const localY = mouse.row - 1 - bounds.row;
+    if (localX < 0 || localY < 0 || localX >= bounds.width || localY >= bounds.height) {
+      return true;
+    }
+    this.handleLocalClick(localX, localY);
+    return true;
+  }
+
+  private handleLocalClick(localX: number, localY: number): HitAction | null {
+    const matched = this.hitTargets.find(
+      (target) => target.row === localY && localX >= target.startX && localX < target.endX,
+    );
+    if (!matched) return null;
+    this.executeHitAction(matched.action);
+    return matched.action;
+  }
+
+  private executeHitAction(action: HitAction): void {
+    switch (action.kind) {
+      case "pane":
+        if (this.mode.kind === "chat") {
+          this.activePane = action.pane;
+          this.tui.requestRender();
+        }
+        return;
+      case "apply":
+        if (!this.thread.busy && this.mode.kind === "chat") {
+          this.startApplyFlow();
+        }
+        return;
+      case "newThread":
+        if (this.mode.kind === "chat") {
+          this.startNewThreadFlow();
+        }
+        return;
+      case "pasteImage":
+        if (this.mode.kind === "chat" && !this.thread.busy) {
+          void this.requestPasteImage();
+        }
+        return;
+      case "removeImage":
+        if (this.mode.kind === "chat") {
+          this.removeAttachment(action.marker);
+        }
+        return;
+      case "clearImages":
+        if (this.mode.kind === "chat") {
+          this.clearAllAttachments();
+        }
+        return;
+      case "edit":
+        if (!this.thread.busy && this.mode.kind === "chat") {
+          this.openDraftEditor("编辑草稿", this.thread.draft);
+        }
+        return;
+      case "capture":
+        if (!this.thread.busy && this.mode.kind === "chat") {
+          if (!this.thread.lastAssistantChat) {
+            this.thread.notice = "暂无可采用的助手回复";
+            this.tui.requestRender();
+            return;
+          }
+          this.openDraftEditor("采用最近回复为草稿", this.thread.lastAssistantChat);
+        }
+        return;
+      case "versions":
+        if (!this.thread.busy && this.mode.kind === "chat") {
+          if (!this.thread.versions.length) {
+            this.thread.notice = "暂无历史草稿版本";
+            this.tui.requestRender();
+            return;
+          }
+          this.mode = { kind: "versions", selectedIndex: 0 };
+          this.syncEditorFocus();
+          this.tui.requestRender();
+        }
+        return;
+      case "unfocus":
+        this.persistPendingInput();
+        this.callbacks.onUnfocus();
+        return;
+      case "toggleWidth":
+        if (this.mode.kind === "chat") {
+          this.persistPendingInput();
+          this.callbacks.onToggleWidth();
+        }
+        return;
+      case "toggleHeight":
+        this.callbacks.onToggleHeight();
+        return;
+      case "dismiss":
+        if (this.thread.busy) {
+          this.thread.abort();
+        } else {
+          this.persistPendingInput();
+          this.callbacks.onDismiss();
+        }
+        return;
+      case "saveEdit":
+        if (this.mode.kind === "edit") {
+          this.saveDraftEditor();
+        }
+        return;
+      case "cancelSubMode":
+        if (this.mode.kind !== "chat") {
+          this.mode = { kind: "chat" };
+          this.syncEditorFocus();
+          this.tui.requestRender();
+        }
+        return;
+      case "confirmSubMode":
+        if (this.mode.kind === "versions") {
+          this.restoreSelectedVersion();
+        } else if (this.mode.kind === "confirmNew") {
+          if (this.mode.selectedIndex === 0) {
+            this.triggerNewThread();
+          } else {
+            this.mode = { kind: "chat" };
+            this.syncEditorFocus();
+            this.tui.requestRender();
+          }
+        } else if (this.mode.kind === "applyConfirm") {
+          this.executeApplyConfirmChoice(this.mode.selectedIndex);
+        }
+        return;
+      case "selectVersion":
+        if (this.mode.kind === "versions") {
+          if (this.mode.selectedIndex === action.index) {
+            this.restoreSelectedVersion();
+          } else {
+            this.mode.selectedIndex = action.index;
+            this.tui.requestRender();
+          }
+        }
+        return;
+      case "confirmNewChoice":
+        if (this.mode.kind === "confirmNew") {
+          if (action.choice === 0) {
+            this.triggerNewThread();
+          } else {
+            this.mode = { kind: "chat" };
+            this.syncEditorFocus();
+            this.tui.requestRender();
+          }
+        }
+        return;
+      case "applyConfirmChoice":
+        if (this.mode.kind === "applyConfirm") {
+          this.executeApplyConfirmChoice(action.choice);
+        }
+        return;
+    }
   }
 
   private scrollPane(pane: 0 | 1, deltaFromBottom: number): void {
@@ -330,11 +874,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
   }
 
   override handleInput(data: string): void {
-    const wheelDelta = this.parseSgrWheelDelta(data);
-    if (wheelDelta !== null) {
-      if (this.mode.kind === "chat") {
-        this.scrollPane(this.activePane, wheelDelta);
-      }
+    if (this.handleSgrMouseInput(data)) {
       return;
     }
 
@@ -377,8 +917,22 @@ export class RefineOverlayComponent extends Container implements Focusable {
   }
 
   private handleChatModeInput(data: string): void {
+    if (this.matchesPasteImageKey(data)) {
+      void this.requestPasteImage();
+      return;
+    }
+    if (
+      this.sshSession &&
+      this.pasteSettings.shortcut &&
+      this.keybindings.matches(data, "app.clipboard.pasteImage")
+    ) {
+      return;
+    }
+
     if (matchesKey(data, Key.escape)) {
-      if (this.thread.busy) {
+      if (this.pasteBusy) {
+        this.cancelImagePaste();
+      } else if (this.thread.busy) {
         this.thread.abort();
       } else {
         this.persistPendingInput();
@@ -456,15 +1010,31 @@ export class RefineOverlayComponent extends Container implements Focusable {
       }
     }
 
-    this.chatEditor.disableSubmit = this.thread.busy;
+    this.chatEditor.disableSubmit = this.thread.busy || this.pasteBusy;
     this.chatEditor.handleInput(data);
     this.thread.pendingInput = this.chatEditor.getExpandedText();
+    this.reconcileAttachments();
   }
 
   private openDraftEditor(title: string, initialText: string): void {
     this.persistPendingInput();
     this.draftEditor.setText(initialText);
     this.mode = { kind: "edit", title };
+    this.syncEditorFocus();
+    this.tui.requestRender();
+  }
+
+  private saveDraftEditor(): void {
+    const edited = this.draftEditor.getExpandedText();
+    if (!edited.trim()) {
+      this.thread.notice = "草稿内容为空，未保存";
+    } else {
+      this.thread.saveDraft(edited, true);
+      this.thread.notice = `已保存草稿 v${this.thread.versionNumber} · 按 Alt+a 回填到主输入框`;
+      this.activePane = 1;
+      this.scrollOffsets[1] = 0;
+    }
+    this.mode = { kind: "chat" };
     this.syncEditorFocus();
     this.tui.requestRender();
   }
@@ -477,18 +1047,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
       return;
     }
     if (matchesKey(data, Key.ctrl("s")) || matchesKey(data, Key.alt("s"))) {
-      const edited = this.draftEditor.getExpandedText();
-      if (!edited.trim()) {
-        this.thread.notice = "草稿内容为空，未保存";
-      } else {
-        this.thread.saveDraft(edited, true);
-        this.thread.notice = `已保存草稿 v${this.thread.versionNumber} · 按 Alt+a 回填到主输入框`;
-        this.activePane = 1;
-        this.scrollOffsets[1] = 0;
-      }
-      this.mode = { kind: "chat" };
-      this.syncEditorFocus();
-      this.tui.requestRender();
+      this.saveDraftEditor();
       return;
     }
     // 草稿编辑模式下按 Enter 直接插入换行，避免编写多段提示词时误提交退出。
@@ -498,6 +1057,19 @@ export class RefineOverlayComponent extends Container implements Focusable {
       return;
     }
     this.draftEditor.handleInput(data);
+  }
+
+  private restoreSelectedVersion(): void {
+    if (this.mode.kind !== "versions") return;
+    const count = this.thread.versions.length;
+    if (count === 0) return;
+    const versionIndex = count - 1 - this.mode.selectedIndex;
+    this.thread.restoreVersion(versionIndex);
+    this.activePane = 1;
+    this.scrollOffsets[1] = 0;
+    this.mode = { kind: "chat" };
+    this.syncEditorFocus();
+    this.tui.requestRender();
   }
 
   private handleVersionsModeInput(data: string): void {
@@ -520,13 +1092,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
       return;
     }
     if (matchesKey(data, Key.enter)) {
-      const versionIndex = count - 1 - this.mode.selectedIndex;
-      this.thread.restoreVersion(versionIndex);
-      this.activePane = 1;
-      this.scrollOffsets[1] = 0;
-      this.mode = { kind: "chat" };
-      this.syncEditorFocus();
-      this.tui.requestRender();
+      this.restoreSelectedVersion();
     }
   }
 
@@ -812,7 +1378,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
     };
   }
 
-  private renderHeader(innerWidth: number): string {
+  private renderHeader(innerWidth: number, row: number, registerHit: (row: number, start: number, width: number, action: HitAction) => void): string {
     const title = this.theme.fg("accent", this.theme.bold("Refine"));
     const badges: string[] = [];
     if (this.thread.versionNumber > 0) {
@@ -831,11 +1397,47 @@ export class RefineOverlayComponent extends Container implements Focusable {
       badges.push(this.theme.fg("warning", "主对话已变化 · Alt+n 新建"));
     }
     const left = " " + [title, ...badges].join(this.theme.fg("dim", " · "));
-    const rightText = this.thread.modelId ? `${this.thread.modelId} ` : "";
-    return alignPair(left, this.theme.fg("dim", rightText), innerWidth);
+
+    const winButtons: Array<{ label: string; action: HitAction }> = [
+      { label: this.callbacks.getWidthMode() === "full" ? "[窗]" : "[宽]", action: { kind: "toggleWidth" } },
+      { label: this.callbacks.getHeightMode() === "full" ? "[缩]" : "[高]", action: { kind: "toggleHeight" } },
+      { label: "[×]", action: { kind: "dismiss" } },
+    ];
+    const buttonsText = winButtons.map((btn) => this.theme.fg("dim", btn.label)).join(" ");
+    const modelPart = this.thread.modelId ? `${this.theme.fg("dim", this.thread.modelId)}  ` : "";
+    const fullRight = `${modelPart}${buttonsText} `;
+    const compactRight = `${buttonsText} `;
+
+    const leftWidth = visibleWidth(left);
+    let chosenRight = "";
+    let includeModel = false;
+    if (leftWidth + visibleWidth(fullRight) + 2 <= innerWidth) {
+      chosenRight = fullRight;
+      includeModel = Boolean(modelPart);
+    } else if (leftWidth + visibleWidth(compactRight) + 2 <= innerWidth) {
+      chosenRight = compactRight;
+    }
+
+    if (chosenRight) {
+      const rightStart = innerWidth - visibleWidth(chosenRight);
+      let cursor = rightStart + (includeModel ? visibleWidth(modelPart) : 0);
+      for (const btn of winButtons) {
+        const w = visibleWidth(btn.label);
+        registerHit(row, cursor, w, btn.action);
+        cursor += w + 1;
+      }
+      return fitWidth(left, rightStart) + chosenRight;
+    }
+
+    return fitWidth(left, innerWidth);
   }
 
-  private renderChatBody(innerWidth: number, bodyHeight: number): {
+  private renderChatBody(
+    innerWidth: number,
+    bodyHeight: number,
+    subHeaderRow: number,
+    registerHit: (row: number, start: number, width: number, action: HitAction) => void,
+  ): {
     subHeader: string;
     rows: string[];
   } {
@@ -857,10 +1459,13 @@ export class RefineOverlayComponent extends Container implements Focusable {
         leftPane.hiddenAbove || leftPane.hiddenBelow
           ? this.theme.fg("dim", `↑${leftPane.hiddenAbove} ↓${leftPane.hiddenBelow} `)
           : "";
-      const rightScroll =
+      const rightActionLabel = this.thread.draft ? "[编辑]" : "[采用]";
+      const rightActionKind: HitAction = this.thread.draft ? { kind: "edit" } : { kind: "capture" };
+      const rightScrollPrefix =
         rightPane.hiddenAbove || rightPane.hiddenBelow
-          ? this.theme.fg("dim", `↑${rightPane.hiddenAbove} ↓${rightPane.hiddenBelow} `)
-          : this.theme.fg("dim", this.thread.draft ? "Alt+e 编辑 " : "Alt+c 采用 ");
+          ? `↑${rightPane.hiddenAbove} ↓${rightPane.hiddenBelow} `
+          : "";
+      const rightMeta = this.theme.fg("dim", `${rightScrollPrefix}${rightActionLabel} `);
 
       const leftLabel =
         " " +
@@ -876,10 +1481,18 @@ export class RefineOverlayComponent extends Container implements Focusable {
           ? this.theme.fg("accent", this.theme.bold(`● ${draftTitle}`))
           : this.theme.fg("dim", `○ ${draftTitle}`));
 
+      registerHit(subHeaderRow, 1, visibleWidth(leftLabel) - 1, { kind: "pane", pane: 0 });
+      const rightStartX = leftWidth + 1;
+      registerHit(subHeaderRow, rightStartX + 1, visibleWidth(rightLabel) - 1, { kind: "pane", pane: 1 });
+      if (visibleWidth(rightLabel) + visibleWidth(rightMeta) + 2 <= rightWidth) {
+        const btnStart = rightStartX + rightWidth - visibleWidth(rightActionLabel) - 1;
+        registerHit(subHeaderRow, btnStart, visibleWidth(rightActionLabel), rightActionKind);
+      }
+
       const subHeader =
         alignPair(leftLabel, leftScroll, leftWidth) +
         divider +
-        alignPair(rightLabel, rightScroll, rightWidth);
+        alignPair(rightLabel, rightMeta, rightWidth);
 
       const rows = Array.from(
         { length: bodyHeight },
@@ -901,6 +1514,11 @@ export class RefineOverlayComponent extends Container implements Focusable {
       this.activePane === 1
         ? this.theme.bg("customMessageBg", this.theme.fg("accent", this.theme.bold(draftLabel)))
         : this.theme.fg("dim", draftLabel);
+    const chatTabWidth = visibleWidth(chatTab);
+    const draftTabWidth = visibleWidth(draftTab);
+    registerHit(subHeaderRow, 1, chatTabWidth, { kind: "pane", pane: 0 });
+    registerHit(subHeaderRow, 1 + chatTabWidth + 1, draftTabWidth, { kind: "pane", pane: 1 });
+
     const scrollInfo =
       activeSlice.hiddenAbove || activeSlice.hiddenBelow
         ? `↑${activeSlice.hiddenAbove} ↓${activeSlice.hiddenBelow} · `
@@ -921,7 +1539,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
     this.lastDualPane = false;
     const subHeader = alignPair(
       " " + this.theme.fg("accent", this.theme.bold(title)),
-      this.theme.fg("dim", "Enter 换行 · Ctrl+s / Alt+s 保存 · Esc 取消 "),
+      this.theme.fg("dim", "Enter 换行 · Ctrl+s 保存 · Esc 取消 "),
       innerWidth,
     );
     const raw = this.draftEditor.render(Math.max(1, innerWidth - 2)).slice(1, -1);
@@ -936,6 +1554,8 @@ export class RefineOverlayComponent extends Container implements Focusable {
     innerWidth: number,
     bodyHeight: number,
     selectedIndex: number,
+    bodyStartRow: number,
+    registerHit: (row: number, start: number, width: number, action: HitAction) => void,
   ): { subHeader: string; rows: string[] } {
     const versions = this.thread.versions;
     const total = versions.length;
@@ -943,7 +1563,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
     const selectedText = versions[selectedVersionIndex] ?? "";
     const subHeader = alignPair(
       " " + this.theme.fg("accent", this.theme.bold(`历史草稿（共 ${total} 版，恢复保留历史）`)),
-      this.theme.fg("dim", "↑↓ 预览 · Enter 恢复 · Esc 返回 "),
+      this.theme.fg("dim", "点击或 ↑↓ 预览 · 再次点击/Enter 恢复 "),
       innerWidth,
     );
 
@@ -960,6 +1580,12 @@ export class RefineOverlayComponent extends Container implements Focusable {
           const selected = idx === selectedIndex;
           const summary = item.content.replace(/\s+/g, " ");
           const label = `${selected ? "▸ " : "  "}v${item.version}  ${summary}`;
+          if (idx < bodyHeight) {
+            registerHit(bodyStartRow + idx, 1, Math.max(1, leftWidth - 2), {
+              kind: "selectVersion",
+              index: idx,
+            });
+          }
           return selected
             ? this.theme.fg("accent", this.theme.bold(label))
             : this.theme.fg("dim", label);
@@ -989,6 +1615,13 @@ export class RefineOverlayComponent extends Container implements Focusable {
       const summary = (versions[versionNum - 1] ?? "").replace(/\s+/g, " ");
       const selected = i === selectedIndex;
       const line = `${selected ? "▸ " : "  "}v${versionNum}  ${summary}`;
+      const rowOffset = visibleList.length;
+      if (rowOffset < bodyHeight) {
+        registerHit(bodyStartRow + rowOffset, 1, Math.max(1, innerWidth - 2), {
+          kind: "selectVersion",
+          index: i,
+        });
+      }
       visibleList.push(
         selected ? this.theme.fg("accent", this.theme.bold(line)) : this.theme.fg("dim", line),
       );
@@ -1008,17 +1641,28 @@ export class RefineOverlayComponent extends Container implements Focusable {
     innerWidth: number,
     bodyHeight: number,
     selectedIndex: number,
+    bodyStartRow: number,
+    registerHit: (row: number, start: number, width: number, action: HitAction) => void,
   ): { subHeader: string; rows: string[] } {
     this.lastDualPane = false;
     const subHeader = alignPair(
       " " + this.theme.fg("warning", this.theme.bold("新建讨论")),
-      this.theme.fg("dim", "↑↓ 或 1-2 选择 · Enter 确认 · Esc 取消 "),
+      this.theme.fg("dim", "点击选项或 ↑↓/Enter 确认 · Esc 取消 "),
       innerWidth,
     );
     const options = [
       "1. 确认新建讨论（清空当前讨论与草稿，刷新主会话最新快照）",
       "2. 取消，保留当前讨论",
     ];
+    options.forEach((_, idx) => {
+      const rowIndex = 2 + idx;
+      if (rowIndex < bodyHeight) {
+        registerHit(bodyStartRow + rowIndex, 1, Math.max(1, innerWidth - 2), {
+          kind: "confirmNewChoice",
+          choice: idx === 0 ? 0 : 1,
+        });
+      }
+    });
     const contentLines: string[] = [
       this.theme.fg("dim", "将丢弃当前 Refine 中的对话与草稿版本，并基于主会话最新上下文重新开始："),
       "",
@@ -1040,17 +1684,29 @@ export class RefineOverlayComponent extends Container implements Focusable {
     stage: "stale" | "conflict",
     beforeMainText: string,
     selectedIndex: number,
+    bodyStartRow: number,
+    registerHit: (row: number, start: number, width: number, action: HitAction) => void,
   ): { subHeader: string; rows: string[] } {
     this.lastDualPane = false;
     const isStale = stage === "stale";
     const subHeader = alignPair(
       " " + this.theme.fg("warning", this.theme.bold(isStale ? "本轮未更新草稿" : "主输入框非空")),
-      this.theme.fg("dim", "↑↓ 或 1-3 选择 · Enter 确认 · Esc 取消 "),
+      this.theme.fg("dim", "点击选项或 ↑↓/1-3 选择 · Esc 取消 "),
       innerWidth,
     );
     const options = isStale
       ? ["1. 取消，留在 Refine", "2. 仍回填当前草稿"]
       : ["1. 取消（保护主输入框原文）", "2. 替换主输入框原文", "3. 追加到主输入框末尾"];
+
+    options.forEach((_, idx) => {
+      const rowIndex = 2 + idx;
+      if (rowIndex < bodyHeight) {
+        registerHit(bodyStartRow + rowIndex, 1, Math.max(1, innerWidth - 2), {
+          kind: "applyConfirmChoice",
+          choice: idx,
+        });
+      }
+    });
 
     const contentLines: string[] = [
       this.theme.fg(
@@ -1088,13 +1744,13 @@ export class RefineOverlayComponent extends Container implements Focusable {
 
   private renderStatusText(): string {
     if (!this._focused) {
-      return "当前焦点在主会话 · 按 Alt+r 返回 Refine，或直接操作主会话";
+      return "当前焦点在主会话 · 按 Alt+r 或点击浮窗返回 Refine";
     }
     if (this.mode.kind === "edit") {
-      return "正在编辑草稿 · 保存后会生成新版本，仍需按 Alt+a 回填主输入框";
+      return "正在编辑草稿 · 保存后会生成新版本，仍需回填到主输入框";
     }
     if (this.mode.kind === "versions") {
-      return "选择任意历史版本可实时预览全文，Enter 恢复为最新版";
+      return "点击任意版本实时预览全文，再次点击或点下方 [恢复] 设为最新版";
     }
     if (this.mode.kind === "confirmNew") {
       return "确认后将立即清空旧讨论并重新读取主会话最新上下文";
@@ -1102,61 +1758,134 @@ export class RefineOverlayComponent extends Container implements Focusable {
     if (this.mode.kind === "applyConfirm") {
       return "回填只写入主输入框，不会自动发送给主 Agent";
     }
+    if (this.pasteStatus) {
+      return this.pasteStatus;
+    }
     if (this.thread.busy) {
-      return "正在生成回复… 生成期间可继续打字，Esc 停止本轮";
+      return "正在生成回复… 生成期间可继续打字，点 [停止] 或按 Esc 中止";
     }
     if (this.thread.notice) {
       return this.thread.notice;
     }
     if (this.callbacks.isMainStale()) {
-      return "主对话已有新消息 · 按 Alt+n 基于最新上下文新建讨论，或继续当前话题";
+      return "主对话已有新消息 · 点下方 [新建] 或按 Alt+n 基于最新上下文新建讨论";
     }
-    return "就绪 · Enter 发送讨论，Alt+n 新建讨论，Alt+r 切回主会话（不关弹窗）";
+    return "就绪 · Enter 发送讨论，可直接点击下方操作按钮或使用快捷键";
   }
 
-  private renderHintsLine(innerWidth: number): string {
-    let items: string[];
+  private renderActionBar(
+    innerWidth: number,
+    row: number,
+    registerHit: (row: number, start: number, width: number, action: HitAction) => void,
+  ): string {
+    let chips: ActionChip[];
     if (this.mode.kind === "edit") {
-      items = ["Ctrl+s / Alt+s 保存", "Enter 换行", "Esc 取消"];
-    } else if (
-      this.mode.kind === "versions" ||
-      this.mode.kind === "confirmNew" ||
-      this.mode.kind === "applyConfirm"
-    ) {
-      items = ["↑↓ 选择", "Enter 确认", "Esc 返回", "Alt+r 切焦点"];
+      chips = [
+        { label: "[保存]", shortcut: "Ctrl+s", action: { kind: "saveEdit" } },
+        { label: "[取消]", shortcut: "Esc", action: { kind: "cancelSubMode" } },
+      ];
+    } else if (this.mode.kind === "versions") {
+      chips = [
+        { label: "[恢复]", shortcut: "Enter", action: { kind: "confirmSubMode" } },
+        { label: "[返回]", shortcut: "Esc", action: { kind: "cancelSubMode" } },
+        { label: "[切焦点]", shortcut: "Alt+r", action: { kind: "unfocus" } },
+      ];
+    } else if (this.mode.kind === "confirmNew" || this.mode.kind === "applyConfirm") {
+      chips = [
+        { label: "[确认]", shortcut: "Enter", action: { kind: "confirmSubMode" } },
+        { label: "[取消]", shortcut: "Esc", action: { kind: "cancelSubMode" } },
+      ];
     } else {
-      items = [
-        "Enter 发送",
-        "Alt+a 回填",
-        "Alt+n 新建",
-        "Tab 切栏",
-        "Alt+r 切焦点",
-        "Esc 收起",
-        "Alt+e 编辑",
-        "Alt+v 历史",
-        "Alt+c 采用",
-        "Alt+w/h 尺寸",
+      chips = [
+        { label: "[回填]", shortcut: "Alt+a", action: { kind: "apply" } },
+        { label: "[贴图]", shortcut: this.pasteSettings.shortcut ?? "Ctrl+v", action: { kind: "pasteImage" } },
+        { label: "[新建]", shortcut: "Alt+n", action: { kind: "newThread" } },
+        { label: "[编辑]", shortcut: "Alt+e", action: { kind: "edit" } },
+        { label: "[历史]", shortcut: "Alt+v", action: { kind: "versions" } },
+        { label: "[采用]", shortcut: "Alt+c", action: { kind: "capture" } },
+        { label: "[切焦点]", shortcut: "Alt+r", action: { kind: "unfocus" } },
+        { label: this.thread.busy ? "[停止]" : "[收起]", shortcut: "Esc", action: { kind: "dismiss" } },
       ];
     }
-    return " " + this.theme.fg("dim", buildResponsiveHints(items, Math.max(1, innerWidth - 2)));
+
+    const compact = innerWidth < 104;
+    const formatChip = (chip: ActionChip) => {
+      const btn = this.theme.fg("accent", chip.label);
+      if (compact || !chip.shortcut) return btn;
+      return `${btn} ${this.theme.fg("dim", chip.shortcut)}`;
+    };
+
+    const bar = buildClickableChipBar(
+      chips,
+      Math.max(1, innerWidth - 2),
+      formatChip,
+      this.theme.fg("dim", " · "),
+    );
+    for (const span of bar.spans) {
+      registerHit(row, 1 + span.startOffset, span.endOffset - span.startOffset, span.action);
+    }
+    return " " + bar.text;
+  }
+
+  private renderAttachmentsBar(
+    innerWidth: number,
+    row: number,
+    registerHit: (row: number, start: number, width: number, action: HitAction) => void,
+  ): string {
+    const prefix = " " + this.theme.fg("dim", "图片: ");
+    const prefixWidth = visibleWidth(prefix);
+    const chips: ActionChip[] = [
+      ...this.thread.pendingImages.map((item) => ({
+        label: `[${item.label} ×]`,
+        action: { kind: "removeImage", marker: item.marker } as HitAction,
+      })),
+      { label: "[清空]", action: { kind: "clearImages" } as HitAction },
+    ];
+    const bar = buildClickableChipBar(
+      chips,
+      Math.max(1, innerWidth - prefixWidth - 1),
+      (chip) =>
+        chip.action.kind === "clearImages"
+          ? this.theme.fg("warning", chip.label)
+          : this.theme.bg("userMessageBg", this.theme.fg("accent", chip.label)),
+      " ",
+    );
+    for (const span of bar.spans) {
+      registerHit(row, prefixWidth + span.startOffset, span.endOffset - span.startOffset, span.action);
+    }
+    return prefix + bar.text;
   }
 
   override render(width: number): string[] {
     const dialogWidth = Math.max(24, width);
     const borderColumns = this.borderless ? 0 : 2;
     const innerWidth = Math.max(22, dialogWidth - borderColumns);
+    const borderOffset = this.borderless ? 0 : 1;
 
     const dialogHeight = getRefineDialogRows(
       this.callbacks.getHeightMode(),
       this.tui.terminal?.rows ?? process.stdout.rows,
     );
     if (dialogWidth < 34 || dialogHeight < 10) {
+      this.hitTargets = [];
       return [
         fitWidth(this.theme.fg("warning", "Refine · 请放大终端 · Esc 收起"), dialogWidth),
       ];
     }
 
+    const nextHits: HitTarget[] = [];
+    const registerHit = (row: number, innerStart: number, spanWidth: number, action: HitAction) => {
+      if (spanWidth <= 0) return;
+      nextHits.push({
+        row,
+        startX: borderOffset + innerStart,
+        endX: borderOffset + innerStart + spanWidth,
+        action,
+      });
+    };
+
     const showChatInput = this.mode.kind === "chat";
+    const showAttachments = showChatInput && this.thread.pendingImages.length > 0;
     const editorLines = showChatInput
       ? sliceEditorLines(
           this.chatEditor.render(Math.max(1, innerWidth - 4)).slice(1, -1),
@@ -1164,17 +1893,34 @@ export class RefineOverlayComponent extends Container implements Focusable {
         )
       : [];
 
-    // 固定外壳行：顶边框 + 标题 + 次标题 + 分隔线 + 分隔线 + 状态行 + 输入区(仅聊天态) + 提示行 + 底边框。
-    const fixedRows = 8 + editorLines.length;
+    // 固定外壳行：顶边框(0) + 标题(1) + 次标题(2) + 分隔线(3) + 主体(4..4+H-1) + 分隔线 + 状态行 + 附件行(可选) + 输入区 + 操作栏 + 底边框。
+    const fixedRows = 8 + editorLines.length + (showAttachments ? 1 : 0);
     const bodyHeight = Math.max(MIN_BODY_ROWS, dialogHeight - fixedRows);
+    const headerRow = 1;
+    const subHeaderRow = 2;
+    const bodyStartRow = 4;
+
+    const headerLine = this.renderHeader(innerWidth, headerRow, registerHit);
 
     let bodyResult: { subHeader: string; rows: string[] };
     if (this.mode.kind === "edit") {
       bodyResult = this.renderEditBody(innerWidth, bodyHeight, this.mode.title);
     } else if (this.mode.kind === "versions") {
-      bodyResult = this.renderVersionsBody(innerWidth, bodyHeight, this.mode.selectedIndex);
+      bodyResult = this.renderVersionsBody(
+        innerWidth,
+        bodyHeight,
+        this.mode.selectedIndex,
+        bodyStartRow,
+        registerHit,
+      );
     } else if (this.mode.kind === "confirmNew") {
-      bodyResult = this.renderConfirmNewBody(innerWidth, bodyHeight, this.mode.selectedIndex);
+      bodyResult = this.renderConfirmNewBody(
+        innerWidth,
+        bodyHeight,
+        this.mode.selectedIndex,
+        bodyStartRow,
+        registerHit,
+      );
     } else if (this.mode.kind === "applyConfirm") {
       bodyResult = this.renderApplyConfirmBody(
         innerWidth,
@@ -1182,14 +1928,16 @@ export class RefineOverlayComponent extends Container implements Focusable {
         this.mode.stage,
         this.mode.beforeMainText,
         this.mode.selectedIndex,
+        bodyStartRow,
+        registerHit,
       );
     } else {
-      bodyResult = this.renderChatBody(innerWidth, bodyHeight);
+      bodyResult = this.renderChatBody(innerWidth, bodyHeight, subHeaderRow, registerHit);
     }
 
     const lines: string[] = [
       this.topBorder(innerWidth),
-      this.frameLine(this.renderHeader(innerWidth), innerWidth),
+      this.frameLine(headerLine, innerWidth),
       this.frameLine(bodyResult.subHeader, innerWidth),
       this.ruleLine(innerWidth),
     ];
@@ -1206,6 +1954,13 @@ export class RefineOverlayComponent extends Container implements Focusable {
       ),
     );
 
+    if (showAttachments) {
+      const attachRow = lines.length;
+      lines.push(
+        this.frameLine(this.renderAttachmentsBar(innerWidth, attachRow, registerHit), innerWidth),
+      );
+    }
+
     if (showChatInput) {
       const promptPrefix = this._focused
         ? this.theme.fg("accent", " > ")
@@ -1216,8 +1971,11 @@ export class RefineOverlayComponent extends Container implements Focusable {
       });
     }
 
-    lines.push(this.frameLine(this.renderHintsLine(innerWidth), innerWidth));
+    const actionBarRow = lines.length;
+    lines.push(this.frameLine(this.renderActionBar(innerWidth, actionBarRow, registerHit), innerWidth));
     lines.push(this.bottomBorder(innerWidth));
+
+    this.hitTargets = nextHits;
 
     return lines.map((line) =>
       visibleWidth(line) > dialogWidth ? truncateToWidth(line, dialogWidth, "") : line,
