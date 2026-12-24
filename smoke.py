@@ -218,7 +218,8 @@ try:
     assert "● 讨论" in display() and "○ 草稿 v1" in display()
     assert "CONTEXT_MARK" in str(calls[1]["messages"]) and "评估流程" in str(calls[1]["messages"])
     assert not calls[1].get("tools") and "提示词讨论助手" in str(calls[1]["messages"])
-    assert "决策树" in str(calls[1]["messages"]) and "推荐" in str(calls[1]["messages"])
+    assert "决策树" in str(calls[1]["messages"]) and "重新计算前沿" in str(calls[1]["messages"])
+    assert "严禁替用户静默假设" in str(calls[1]["messages"])
 
     # 3. 多轮讨论与中文宽字符边框对齐检查
     enter("补充要求，中文标点。P95")
@@ -341,11 +342,11 @@ try:
     send("UNSENT_MARK")
     send(ALT_R)
     wait("OPTION_A")
-    wait("发现推荐/选项")
+    wait("发现本轮问题")
     assert "UNSENT_MARK" in str(calls[6]["messages"]) and not calls[6].get("tools")
     send(ALT_P)
     wait("选择编号选项")
-    wait("同意以上全部推荐")
+    wait("同意本轮推荐")
     wait("Q1 · 1. OPTION_A")
     send("\x1b[B")  # Q1 · 1. OPTION_A
     send("\x1b[B")  # Q1 · 2. OPTION_B
