@@ -83,6 +83,7 @@ type OverlaySubMode =
   | { kind: "edit"; title: string }
   | { kind: "pick"; options: string[]; selectedIndex: number }
   | { kind: "versions"; selectedIndex: number }
+  | { kind: "confirmNew"; selectedIndex: number }
   | {
       kind: "applyConfirm";
       stage: "stale" | "conflict";
@@ -96,6 +97,7 @@ export interface RefineOverlayCallbacks {
   isMainStale: () => boolean;
   getMainEditorText: () => string;
   applyToMainEditor: (text: string, versionNumber: number) => void;
+  onNewThread: () => Promise<void>;
   onDismiss: () => void;
   onUnfocus: () => void;
   onToggleWidth: () => void;
@@ -158,7 +160,7 @@ function buildResponsiveHints(items: string[], maxWidth: number): string {
 export class RefineOverlayComponent extends Container implements Focusable {
   private readonly tui: TUI;
   private readonly theme: ExtensionContext["ui"]["theme"];
-  private readonly thread: RefineThread;
+  private thread: RefineThread;
   private readonly callbacks: RefineOverlayCallbacks;
   private readonly chatEditor: Editor;
   private readonly draftEditor: Editor;
@@ -166,6 +168,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
 
   private _focused = true;
   private disposed = false;
+  private creatingNewThread = false;
   private activePane: 0 | 1 = 0;
   private scrollOffsets: [number, number] = [0, 0];
   private lastDualPane = false;
@@ -243,6 +246,21 @@ export class RefineOverlayComponent extends Container implements Focusable {
   setPendingInput(text: string): void {
     this.thread.pendingInput = text;
     this.chatEditor.setText(text);
+    this.tui.requestRender();
+  }
+
+  /**
+   * 原地切换到新的讨论会话，不关闭浮窗并重置输入框、滚动位置与子视图状态。
+   */
+  replaceThread(nextThread: RefineThread): void {
+    this.thread = nextThread;
+    this.creatingNewThread = false;
+    this.activePane = 0;
+    this.scrollOffsets = [0, 0];
+    this.mode = { kind: "chat" };
+    this.chatEditor.setText(nextThread.pendingInput);
+    this.draftEditor.setText("");
+    this.syncEditorFocus();
     this.tui.requestRender();
   }
 
@@ -352,6 +370,10 @@ export class RefineOverlayComponent extends Container implements Focusable {
       this.handleVersionsModeInput(data);
       return;
     }
+    if (this.mode.kind === "confirmNew") {
+      this.handleConfirmNewInput(data);
+      return;
+    }
     if (this.mode.kind === "applyConfirm") {
       this.handleApplyConfirmInput(data);
       return;
@@ -402,6 +424,11 @@ export class RefineOverlayComponent extends Container implements Focusable {
         this.scrollPane(this.activePane, -1);
         return;
       }
+    }
+
+    if (matchesKey(data, Key.alt("n"))) {
+      this.startNewThreadFlow();
+      return;
     }
 
     if (!this.thread.busy) {
@@ -510,7 +537,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
       this.tui.requestRender();
       return;
     }
-    if (/^[1-6]$/.test(data)) {
+    if (/^[1-8]$/.test(data)) {
       const idx = Number(data) - 1;
       if (idx < options.length) {
         this.applyPickedOption(options[idx]);
@@ -559,6 +586,80 @@ export class RefineOverlayComponent extends Container implements Focusable {
       this.mode = { kind: "chat" };
       this.syncEditorFocus();
       this.tui.requestRender();
+    }
+  }
+
+  private startNewThreadFlow(): void {
+    if (this.creatingNewThread) return;
+    const isEmpty =
+      !this.thread.busy &&
+      this.thread.rows.length === 0 &&
+      this.thread.versions.length === 0 &&
+      !this.chatEditor.getExpandedText().trim();
+    if (isEmpty) {
+      if (this.callbacks.isMainStale()) {
+        this.triggerNewThread();
+      } else {
+        this.thread.notice = "当前已是最新空白讨论";
+        this.tui.requestRender();
+      }
+      return;
+    }
+    this.persistPendingInput();
+    this.mode = { kind: "confirmNew", selectedIndex: 0 };
+    this.syncEditorFocus();
+    this.tui.requestRender();
+  }
+
+  private triggerNewThread(): void {
+    if (this.creatingNewThread) return;
+    this.creatingNewThread = true;
+    this.mode = { kind: "chat" };
+    this.thread.notice = "正在基于最新主会话上下文新建讨论…";
+    this.syncEditorFocus();
+    this.tui.requestRender();
+    void this.callbacks
+      .onNewThread()
+      .catch((error) => {
+        this.thread.notice = `新建讨论失败：${cleanTerminalText(error instanceof Error ? error.message : String(error))}`;
+      })
+      .finally(() => {
+        this.creatingNewThread = false;
+        this.tui.requestRender();
+      });
+  }
+
+  private handleConfirmNewInput(data: string): void {
+    if (this.mode.kind !== "confirmNew") return;
+    if (matchesKey(data, Key.escape)) {
+      this.mode = { kind: "chat" };
+      this.syncEditorFocus();
+      this.tui.requestRender();
+      return;
+    }
+    if (matchesKey(data, Key.up) || data === "k" || matchesKey(data, Key.down) || data === "j") {
+      this.mode.selectedIndex = this.mode.selectedIndex === 0 ? 1 : 0;
+      this.tui.requestRender();
+      return;
+    }
+    if (data === "1") {
+      this.triggerNewThread();
+      return;
+    }
+    if (data === "2") {
+      this.mode = { kind: "chat" };
+      this.syncEditorFocus();
+      this.tui.requestRender();
+      return;
+    }
+    if (matchesKey(data, Key.enter)) {
+      if (this.mode.selectedIndex === 0) {
+        this.triggerNewThread();
+      } else {
+        this.mode = { kind: "chat" };
+        this.syncEditorFocus();
+        this.tui.requestRender();
+      }
     }
   }
 
@@ -786,7 +887,7 @@ export class RefineOverlayComponent extends Container implements Focusable {
     } else if (!this._focused) {
       badges.push(this.theme.fg("warning", "主会话聚焦"));
     } else if (this.callbacks.isMainStale()) {
-      badges.push(this.theme.fg("dim", "主对话变化，沿用快照"));
+      badges.push(this.theme.fg("warning", "主对话已变化 · Alt+n 新建"));
     }
     const left = " " + [title, ...badges].join(this.theme.fg("dim", " · "));
     const rightText = this.thread.modelId ? `${this.thread.modelId} ` : "";
@@ -990,6 +1091,36 @@ export class RefineOverlayComponent extends Container implements Focusable {
     return { subHeader, rows };
   }
 
+  private renderConfirmNewBody(
+    innerWidth: number,
+    bodyHeight: number,
+    selectedIndex: number,
+  ): { subHeader: string; rows: string[] } {
+    this.lastDualPane = false;
+    const subHeader = alignPair(
+      " " + this.theme.fg("warning", this.theme.bold("新建讨论")),
+      this.theme.fg("dim", "↑↓ 或 1-2 选择 · Enter 确认 · Esc 取消 "),
+      innerWidth,
+    );
+    const options = [
+      "1. 确认新建讨论（清空当前讨论与草稿，刷新主会话最新快照）",
+      "2. 取消，保留当前讨论",
+    ];
+    const contentLines: string[] = [
+      this.theme.fg("dim", "将丢弃当前 Refine 中的对话与草稿版本，并基于主会话最新上下文重新开始："),
+      "",
+      ...options.map((opt, idx) =>
+        idx === selectedIndex
+          ? this.theme.fg("accent", this.theme.bold(`▸ ${opt}`))
+          : `  ${opt}`,
+      ),
+    ];
+    const rows = Array.from({ length: bodyHeight }, (_, idx) =>
+      " " + fitWidth(contentLines[idx] ?? "", Math.max(1, innerWidth - 2)) + " ",
+    );
+    return { subHeader, rows };
+  }
+
   private renderApplyConfirmBody(
     innerWidth: number,
     bodyHeight: number,
@@ -1055,33 +1186,48 @@ export class RefineOverlayComponent extends Container implements Focusable {
     if (this.mode.kind === "versions") {
       return "选择任意历史版本可实时预览全文，Enter 恢复为最新版";
     }
+    if (this.mode.kind === "confirmNew") {
+      return "确认后将立即清空旧讨论并重新读取主会话最新上下文";
+    }
     if (this.mode.kind === "applyConfirm") {
       return "回填只写入主输入框，不会自动发送给主 Agent";
     }
     if (this.thread.busy) {
       return "正在生成回复… 生成期间可继续打字，Esc 停止本轮";
     }
-    return this.thread.notice || "就绪 · Enter 发送讨论，Alt+r 切回主会话（不关弹窗）";
+    if (this.thread.notice) {
+      return this.thread.notice;
+    }
+    if (this.callbacks.isMainStale()) {
+      return "主对话已有新消息 · 按 Alt+n 基于最新上下文新建讨论，或继续当前话题";
+    }
+    return "就绪 · Enter 发送讨论，Alt+n 新建讨论，Alt+r 切回主会话（不关弹窗）";
   }
 
   private renderHintsLine(innerWidth: number): string {
     let items: string[];
     if (this.mode.kind === "edit") {
       items = ["Ctrl+s / Alt+s 保存", "Enter 换行", "Esc 取消"];
-    } else if (this.mode.kind === "pick" || this.mode.kind === "versions" || this.mode.kind === "applyConfirm") {
+    } else if (
+      this.mode.kind === "pick" ||
+      this.mode.kind === "versions" ||
+      this.mode.kind === "confirmNew" ||
+      this.mode.kind === "applyConfirm"
+    ) {
       items = ["↑↓ 选择", "Enter 确认", "Esc 返回", "Alt+r 切焦点"];
     } else {
       items = [
         "Enter 发送",
         "Alt+a 回填",
+        "Alt+n 新建",
         "Tab 切栏",
         "Alt+r 切焦点",
         "Esc 收起",
         "Alt+e 编辑",
         "Alt+v 历史",
-        "Alt+w/h 尺寸",
-        "Alt+c 采用",
         "Alt+p 选选项",
+        "Alt+c 采用",
+        "Alt+w/h 尺寸",
       ];
     }
     return " " + this.theme.fg("dim", buildResponsiveHints(items, Math.max(1, innerWidth - 2)));
@@ -1126,6 +1272,8 @@ export class RefineOverlayComponent extends Container implements Focusable {
       );
     } else if (this.mode.kind === "versions") {
       bodyResult = this.renderVersionsBody(innerWidth, bodyHeight, this.mode.selectedIndex);
+    } else if (this.mode.kind === "confirmNew") {
+      bodyResult = this.renderConfirmNewBody(innerWidth, bodyHeight, this.mode.selectedIndex);
     } else if (this.mode.kind === "applyConfirm") {
       bodyResult = this.renderApplyConfirmBody(
         innerWidth,

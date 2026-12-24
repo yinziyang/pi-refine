@@ -74,6 +74,25 @@ export default function refine(pi: ExtensionAPI) {
     };
   }
 
+  async function recreateThreadInPlace(ctx: ExtensionContext): Promise<RefineThread | undefined> {
+    const currentEpoch = ++epoch;
+    const nextThread = await createRefineThread(ctx, pi);
+    if (currentEpoch !== epoch) {
+      nextThread.dispose();
+      return undefined;
+    }
+    const previous = thread;
+    thread = nextThread;
+    bindThreadUpdates(nextThread);
+    nextThread.notice = "已新建讨论（已同步主会话最新上下文）";
+    if (overlayRuntime && !overlayRuntime.closed && overlayRuntime.component) {
+      overlayRuntime.component.replaceThread(nextThread);
+    }
+    previous?.dispose();
+    syncBackgroundStatus(ctx);
+    return nextThread;
+  }
+
   function openOverlay(ctx: ExtensionContext, activeThread: RefineThread): void {
     if (overlayRuntime && !overlayRuntime.closed) {
       overlayRuntime.handle?.setHidden(false);
@@ -110,11 +129,17 @@ export default function refine(pi: ExtensionAPI) {
           const component = new RefineOverlayComponent(tui, theme, activeThread, {
             getWidthMode: () => widthMode,
             getHeightMode: () => heightMode,
-            isMainStale: () => ctx.sessionManager.getLeafId() !== activeThread.leafId,
+            isMainStale: () => {
+              const current = thread;
+              return Boolean(current && ctx.sessionManager.getLeafId() !== current.leafId);
+            },
             getMainEditorText: () => ctx.ui.getEditorText(),
             applyToMainEditor: (text, versionNumber) => {
               ctx.ui.setEditorText(text);
               closeOverlay(ctx, `Refine v${versionNumber} 已回填 · 未发送`);
+            },
+            onNewThread: async () => {
+              await recreateThreadInPlace(ctx);
             },
             onDismiss: () => {
               closeOverlay(ctx);
@@ -211,6 +236,9 @@ export default function refine(pi: ExtensionAPI) {
       return;
     }
 
+    const forceNew = args === "--new" || args.startsWith("--new ");
+    const cleanArgs = forceNew ? args.slice("--new".length).trim() : args;
+
     // 弹窗已打开时按快捷键，在 Refine 与主会话之间无缝切换焦点，不关闭弹窗。
     if (fromShortcut && overlayRuntime && !overlayRuntime.closed && overlayRuntime.handle) {
       const handle = overlayRuntime.handle;
@@ -240,18 +268,28 @@ export default function refine(pi: ExtensionAPI) {
 
     const task = (async () => {
       try {
-        const currentEpoch = epoch;
-        const isFresh = !thread;
-        const activeThread = thread ?? (await createRefineThread(ctx, pi));
+        const currentEpoch = forceNew ? ++epoch : epoch;
+        const isFresh = forceNew || !thread;
+        const previous = forceNew ? thread : undefined;
+        const activeThread = forceNew
+          ? await createRefineThread(ctx, pi)
+          : (thread ?? (await createRefineThread(ctx, pi)));
         if (currentEpoch !== epoch) {
           activeThread.dispose();
           return;
         }
         thread = activeThread;
         bindThreadUpdates(activeThread);
+        if (forceNew) {
+          activeThread.notice = "已新建讨论（已同步主会话最新上下文）";
+        }
+        if (overlayRuntime && !overlayRuntime.closed && overlayRuntime.component && forceNew) {
+          overlayRuntime.component.replaceThread(activeThread);
+        }
+        previous?.dispose();
 
         const initialPrompt =
-          args ||
+          cleanArgs ||
           (isFresh && fromShortcut && activeThread.initialMainInput.trim()
             ? activeThread.initialMainInput.trim()
             : "");
@@ -294,7 +332,7 @@ export default function refine(pi: ExtensionAPI) {
   pi.on("session_tree", (_, ctx) => resetAll(ctx));
 
   pi.registerCommand("refine", {
-    description: "打开 Refine 浮窗讨论提示词 · /refine [补充内容] · /refine --reset",
+    description: "打开 Refine 浮窗讨论提示词 · /refine [内容] · /refine --new [内容] · /refine --reset",
     handler: (args, ctx) => handleOpen(ctx, args, false),
   });
 

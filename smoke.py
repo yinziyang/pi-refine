@@ -34,7 +34,17 @@ class MockModelHandler(http.server.BaseHTTPRequestHandler):
         elif n == 5:
             parts = ["正在慢速生成…", "第二段"]
         elif n == 7:
-            parts = ["选择方向\n1. OPTION_A\n2. OPTION_B"]
+            parts = [
+                "❓ **Q1** - **排查目标**：先聚焦哪个指标？\n"
+                "1. OPTION_A\n"
+                "2. OPTION_B\n\n"
+                "➡️ 推荐：选 1（OPTION_A），与延迟反馈最直接相关。\n\n"
+                "---\n\n"
+                "❓ **Q2** - **环境范围**：沿用哪个环境？\n"
+                "1. ENV_STAGE\n"
+                "2. ENV_LOCAL\n\n"
+                "➡️ 推荐：选 1（ENV_STAGE），与现有数据一致。"
+            ]
         elif n == 9:
             parts = ["正文提到了 <refine-draft> 和 </refine-draft>，请继续说明。"]
         elif n == 10:
@@ -174,6 +184,7 @@ def enter(text):
 
 
 ALT_R = "\x1br"
+ALT_N = "\x1bn"
 ALT_A = "\x1ba"
 ALT_E = "\x1be"
 ALT_C = "\x1bc"
@@ -207,6 +218,7 @@ try:
     assert "● 讨论" in display() and "○ 草稿 v1" in display()
     assert "CONTEXT_MARK" in str(calls[1]["messages"]) and "评估流程" in str(calls[1]["messages"])
     assert not calls[1].get("tools") and "提示词讨论助手" in str(calls[1]["messages"])
+    assert "决策树" in str(calls[1]["messages"]) and "推荐" in str(calls[1]["messages"])
 
     # 3. 多轮讨论与中文宽字符边框对齐检查
     enter("补充要求，中文标点。P95")
@@ -329,11 +341,14 @@ try:
     send("UNSENT_MARK")
     send(ALT_R)
     wait("OPTION_A")
-    wait("发现编号选项")
+    wait("发现推荐/选项")
     assert "UNSENT_MARK" in str(calls[6]["messages"]) and not calls[6].get("tools")
     send(ALT_P)
     wait("选择编号选项")
-    send("\x1b[B")
+    wait("同意以上全部推荐")
+    wait("Q1 · 1. OPTION_A")
+    send("\x1b[B")  # Q1 · 1. OPTION_A
+    send("\x1b[B")  # Q1 · 2. OPTION_B
     send("\r")
     assert len(calls) == 7
     send("\r")
@@ -378,7 +393,29 @@ try:
     send(ALT_A)
     wait("可能触发命令")
 
-    print("PASS: floating overlay, non-blocking focus, Alt shortcuts, inline panels, safety guards")
+    # 14. 浮窗内 Alt+n 新建讨论（取消与确认），并验证已同步最新主会话快照
+    send(ALT_N)
+    wait("新建讨论")
+    send("\x1b")
+    wait("未完成的内容")
+    send(ALT_N)
+    wait("新建讨论")
+    send("\r")
+    wait("已新建讨论")
+    enter("全新话题")
+    wait("草稿11")
+    assert "MAIN_AFTER_APPLY" in str(calls[10]["messages"])
+    assert "UNSENT_MARK" not in str(calls[10]["messages"])
+
+    # 15. /refine --new 直接从主会话新建讨论
+    send("\x1b")
+    wait("Alt+r 恢复")
+    send("\x15")
+    enter("/refine --new 直接开启新话题")
+    wait("草稿12")
+    assert "全新话题" not in str(calls[11]["messages"])
+
+    print("PASS: floating overlay, non-blocking focus, Alt+n new thread, grilling recommendations, inline panels, safety guards")
 except Exception:
     print("=== SCREEN DUMP ===")
     print(display())
