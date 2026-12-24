@@ -58,11 +58,18 @@ def enter(s):
  send(s);send("\r")
 F2="\x1bOQ";F6="\x1b[17~";F8="\x1b[19~"
 try:
- pump(2.8);enter("CONTEXT_MARK");wait("MAIN_OK")
+ wait("128k",30);pump(.5);enter("CONTEXT_MARK");wait("MAIN_OK")
  enter("/refine 评估流程");wait("草稿2")
  assert "CONTEXT_MARK" in str(calls[1]["messages"]) and "评估流程" in str(calls[1]["messages"])
  assert not calls[1].get("tools") and "提示词讨论助手" in str(calls[1]["messages"])
- enter("补充要求");wait("草稿3")
+ enter("补充要求，中文标点。P95");wait("草稿3")
+ # Wide layout: every row of the preview must start on the same terminal cell.
+ edge=int(screen.columns*0.52)
+ assert "你" in display() and "Pi" in display()
+ for y in range(1,screen.lines-4):
+  assert screen.buffer[y][edge].bg==screen.buffer[1][edge].bg, (y,edge)
+  assert screen.buffer[y][edge-1].bg!=screen.buffer[y][edge].bg, (y,edge)
+ assert "─" not in display()
  assert "评估流程" in str(calls[2]["messages"])
  send("pending");send(F2);wait("pending");send("\t");wait("草稿3");send("\t")
  send("\x1b");wait("恢复");send(F8);wait("pending")

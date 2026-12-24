@@ -15,6 +15,7 @@ import {
   Editor,
   matchesKey,
   visibleWidth,
+  stripTerminalSequences,
   truncateToWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
@@ -117,8 +118,14 @@ class Thread {
     this.last = "";
     this.notice = "";
     this.offset[0] = 0;
-    this.rows.push(new UserMessageComponent(clean(input)));
-    const response = new AssistantMessageComponent(undefined, true);
+    this.rows.push(new UserMessageComponent(clean(input), undefined, 0));
+    const response = new AssistantMessageComponent(
+      undefined,
+      true,
+      undefined,
+      undefined,
+      0,
+    );
     this.rows.push(response);
     let result = "",
       failed = false;
@@ -172,7 +179,6 @@ class Thread {
           this.staleDraft = false;
         }
 
-        if (draft) this.notice = "草稿已更新 · Tab 切栏 · PgUp/Dn 滚动";
         if (!draft) this.notice = "继续讨论 · F3 可采用最近回复";
       } else this.notice = "本轮已停止或失败，草稿未变";
     } catch (e) {
@@ -258,27 +264,70 @@ function modal(ctx: ExtensionContext, t: Thread) {
           void t.send(s);
         }
       };
-      function pane(w: number, h: number, index: number) {
+      // Keep terminal cell widths independent of ANSI styles and UTF-16 length.
+      const fit = (s: string, w: number) => {
+        const clipped = truncateToWidth(s, w, "");
+        return clipped + " ".repeat(Math.max(0, w - visibleWidth(clipped)));
+      };
+      const light = theme.appearance === "light";
+      const color = (fg: number, s: string) =>
+        "\x1b[38;5;" + fg + "m" + s + "\x1b[39m";
+      const mint = (s: string) => color(light ? 23 : 80, theme.bold(s));
+      const soft = (s: string) => color(light ? 60 : 146, s);
+      const band = (s: string, strong = false) => {
+        const code = strong ? (light ? 152 : 24) : light ? 254 : 235;
+        const rgb = light
+          ? strong
+            ? "202;234;236"
+            : "238;243;249"
+          : strong
+            ? "24;68;83"
+            : "27;38;55";
+        const bg =
+          theme.getColorMode() === "truecolor"
+            ? "\x1b[48;2;" + rgb + "m"
+            : "\x1b[48;5;" + code + "m";
+        return (
+          bg +
+          "\x1b[38;5;" +
+          (light ? 234 : 255) +
+          "m" +
+          s.replace(/\x1b\[(?:0|49)?m/g, (m) => m + bg) +
+          "\x1b[0m"
+        );
+      };
+      function pane(width: number, height: number, index: number) {
+        const w = width - 6;
         const lines = index
           ? wrapTextWithAnsi(
               t.draft || "尚无草稿。继续讨论，或按 F3 采用最近回复。",
               w,
             )
-          : t.rows.flatMap((r) => [...r.render(w)]);
+          : t.rows.flatMap((r, k) => {
+              const user = r instanceof UserMessageComponent;
+              // Remove Pi's outer message padding and shell prompt markers inside this overlay.
+              const rows = r
+                .render(w)
+                .map((line) => line.replace(/\x1b\]133;[ABC]\x07/g, ""));
+              const blank = (line: string) =>
+                !stripTerminalSequences(line).trim();
+              while (rows.length && blank(rows[0])) rows.shift();
+              while (rows.length && blank(rows[rows.length - 1])) rows.pop();
+              const role = user
+                ? mint("你")
+                : color(light ? 55 : 147, theme.bold("Pi"));
+              return [...(k ? [""] : []), role, ...rows];
+            });
         const off = (t.offset[index] = Math.min(
           t.offset[index],
-          Math.max(0, lines.length - h),
+          Math.max(0, lines.length - height),
         ));
-        const end = lines.length - off,
-          body = lines.slice(Math.max(0, end - h), end);
-        const title =
-          (index ? "草稿 v" + t.versions.length : "讨论") +
-          (off ? " ↑" + off : "");
-        return [
-          accent((Number(t.preview) === index ? "› " : "  ") + title),
-          ...body,
-          ...Array(Math.max(0, h - body.length)).fill(""),
-        ];
+        const end = lines.length - off;
+        const body = lines.slice(Math.max(0, end - height), end);
+        return Array.from(
+          { length: height },
+          (_, i) => "   " + fit(body[i] ?? "", w) + "   ",
+        );
       }
       return {
         get focused() {
@@ -326,52 +375,81 @@ function modal(ctx: ExtensionContext, t: Thread) {
           ed.disableSubmit = t.busy;
           ed.handleInput(key);
         },
-        render(width: number) {
-          const fit = (s: string, w = width) => truncateToWidth(s, w, "");
-          const height = Math.max(1, Math.floor(tui.terminal.rows * 0.88));
-          if (width < 34 || height < 11)
-            return [fit("Refine · 请放大终端 · Esc")];
-          const editor = ed.render(width);
-          const h = Math.max(1, height - editor.length - 4);
-          const w = Math.floor((width - 3) / 2);
-          const body =
-            width >= 100 && !t.side
-              ? (() => {
-                  const right = pane(width - w - 3, h, 1);
-                  return pane(w, h, 0).map((l, i) => {
-                    l = fit(l, w);
-                    return (
-                      l +
-                      " ".repeat(Math.max(0, w - visibleWidth(l))) +
-                      accent(" │ ") +
-                      right[i]
-                    );
-                  });
-                })()
-              : pane(width, h, Number(t.preview));
-          const hint =
-            width < 100 || t.side
-              ? t.preview
-                ? " · Tab 看讨论"
-                : " · Tab 看草稿"
-              : "";
+        render(available: number) {
+          const width = available - (t.side ? 2 : 0);
+          const height = tui.terminal.rows;
+          if (width < 30 || height < 12)
+            return [truncateToWidth("Refine · 请放大终端 · Esc", width, "")];
+          const dual = width >= 100 && !t.side;
+          const active = Number(t.preview);
+          const leftWidth = dual ? Math.floor(width * 0.52) : width;
+          const rightWidth = width - leftWidth;
+          const editor = ed.render(width - 6);
+          const text = editor.slice(1, -1);
           const stale = ctx.sessionManager.getLeafId() !== t.leaf;
-          return [
-            accent(
-              "Refine · " +
-                (t.busy ? "生成中 Esc 停止" : "讨论") +
-                " · v" +
-                t.versions.length +
-                hint +
-                (stale ? " · 主对话变化，沿用快照" : "") +
-                " · " +
-                t.session.model?.id,
-            ),
-            ...body,
-            ...editor,
-            t.notice || "Enter 讨论  Tab 切栏  PgUp/Dn 滚动  F3 采用回复",
-            accent("F6 回填 F4 编辑 F5 选项 F2 布局 F7 历史 F8 收起"),
-          ].map((s) => fit(s));
+          const hint = dual ? "" : t.preview ? "Tab 看讨论" : "Tab 看草稿";
+          const status = t.busy
+            ? "生成中 Esc 停止"
+            : stale
+              ? "主对话变化，沿用快照"
+              : "";
+          const model = t.session.model?.id ?? "";
+          function pair(a: string, b: string, n = width) {
+            const rw = visibleWidth(b);
+            return (
+              "   " +
+              (visibleWidth(a) + rw + 2 <= n - 6
+                ? fit(a, n - 6 - rw) + b
+                : fit(a, n - 6)) +
+              "   "
+            );
+          }
+          const title = band(
+            pair(theme.bold("Refine") + (status ? "   " + status : ""), model),
+            true,
+          );
+          function label(i: number, w: number) {
+            const heading = i ? "草稿 v" + t.versions.length : "讨论";
+            const mark = t.offset[i] ? "  ↑" + t.offset[i] : "";
+            return pair(
+              (i === active ? mint(heading) : theme.bold(heading)) + mark,
+              dual ? (i ? "F4 编辑" : "") : hint,
+              w,
+            );
+          }
+          const rows = Math.max(0, height - text.length - 8);
+          const body = dual
+            ? pane(leftWidth, rows, 0)
+            : pane(width, rows, active);
+          const right = dual ? pane(rightWidth, rows, 1) : [];
+          const space =
+            " ".repeat(leftWidth) + (dual ? band(" ".repeat(rightWidth)) : "");
+          const keys =
+            width >= 86
+              ? "Enter 讨论    Tab 切栏    F2 布局    F6 回填    F7 历史    F8 收起"
+              : width >= 48
+                ? "Enter 讨论   F2 布局   F6 回填   F8 收起"
+                : "F6 回填  F8 收起";
+          const note = t.notice;
+          const input = text.map((v, i) =>
+            band((i === 0 ? "   > " : "     ") + fit(v, width - 6) + " "),
+          );
+          const frame = [
+            title,
+            space,
+            label(dual ? 0 : active, leftWidth) +
+              (dual ? band(label(1, rightWidth)) : ""),
+            space,
+            ...body.map((l, i) => l + (dual ? band(right[i]) : "")),
+            space,
+            note ? pair(soft(note), "") : " ".repeat(width),
+            ...input,
+            pair(soft(keys), ""),
+            " ".repeat(width),
+          ];
+          if (!t.side) return frame;
+          // Keep a solid edge against the underlying session in overlay mode.
+          return frame.map((row) => band("  ", true) + row);
         },
       };
     },
@@ -379,9 +457,10 @@ function modal(ctx: ExtensionContext, t: Thread) {
       overlay: true,
       overlayOptions: () => ({
         anchor: t.side ? "top-right" : "center",
-        width: t.side ? "52%" : "94%",
-        maxHeight: "92%",
-        margin: 1,
+        width: t.side ? "52%" : "100%",
+        minWidth: 44,
+        maxHeight: "100%",
+        margin: 0,
       }),
     },
   );
